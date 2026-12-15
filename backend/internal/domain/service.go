@@ -6,19 +6,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/mail"
 	"strconv"
 	"time"
 	"unicode/utf8"
 )
-
-// ObjectStore は、ファイル本体のバイト列を保管するストレージ(S3)を抽象化する。
-type ObjectStore interface {
-	PresignPut(ctx context.Context, key string, size int64, ttl time.Duration) (string, error)
-	PresignGet(ctx context.Context, key, filename string, ttl time.Duration) (string, error)
-	// Size はオブジェクトのサイズを返す。オブジェクトが存在しなければ found は false。
-	Size(ctx context.Context, key string) (size int64, found bool, err error)
-	Delete(ctx context.Context, key string) error
-}
 
 // Config は、サービスの制限値と設定を保持する(docs/requirements.md §5)。
 type Config struct {
@@ -29,12 +21,22 @@ type Config struct {
 	MaxMaxDownloads  int64
 	PutTTL           time.Duration
 	GetTTL           time.Duration
-	PendingGrace     time.Duration // how long a pending upload may stay incomplete
-	ExhaustedGrace   time.Duration // deadline given to a file once its last download is issued
+	PendingGrace     time.Duration // pending のアップロードを未完了のまま置ける期間
+	ExhaustedGrace   time.Duration // 最後のダウンロードを発行したファイルに与える期限
 	PublicBaseURL    string
+
+	MinPasswordLen      int
+	MaxPasswordLen      int
+	MaxPasswordAttempts int64
+	LockDuration        time.Duration
+
+	IPHashSalt     string
+	EventsExtraTTL time.Duration // イベントはファイルよりこの期間だけ長く残る(NFR-4)
+	TombstoneTTL   time.Duration // 削除済みレコードを、DynamoDB TTL が消すまで保持する期間
+	MaxEventsShown int
 }
 
-// DefaultConfig returns the documented defaults.
+// DefaultConfig は、ドキュメントに記載した既定値を返す。
 func DefaultConfig() Config {
 	return Config{
 		MaxFileBytes:     100 * 1024 * 1024,
@@ -46,28 +48,58 @@ func DefaultConfig() Config {
 		GetTTL:           60 * time.Second,
 		PendingGrace:     time.Hour,
 		ExhaustedGrace:   120 * time.Second,
+
+		MinPasswordLen:      8,
+		MaxPasswordLen:      128,
+		MaxPasswordAttempts: 5,
+		LockDuration:        15 * time.Minute,
+
+		EventsExtraTTL: 30 * 24 * time.Hour,
+		TombstoneTTL:   24 * time.Hour,
+		MaxEventsShown: 100,
 	}
 }
 
-// Service implements the use cases. It depends only on interfaces.
-type Service struct {
-	cfg     Config
-	files   FileStore
-	objects ObjectStore
-	now     func() time.Time
-	rand    io.Reader
-	log     *slog.Logger
+// Deps は、Service の協調オブジェクトである。Events と Notifier は省略可能。
+type Deps struct {
+	Files    FileStore
+	Objects  ObjectStore
+	Events   EventStore
+	Notifier Notifier
+	Hasher   PasswordHasher
 }
 
-// Option customises a Service (mainly for tests).
+// Service はユースケースを実装する。依存するのはインターフェースのみ。
+type Service struct {
+	cfg      Config
+	files    FileStore
+	objects  ObjectStore
+	events   EventStore
+	notifier Notifier
+	hasher   PasswordHasher
+	now      func() time.Time
+	rand     io.Reader
+	log      *slog.Logger
+}
+
+// Option は、Service をカスタマイズする(主にテスト用)。
 type Option func(*Service)
 
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
 func WithRand(r io.Reader) Option           { return func(s *Service) { s.rand = r } }
 func WithLogger(l *slog.Logger) Option      { return func(s *Service) { s.log = l } }
 
-func NewService(cfg Config, files FileStore, objects ObjectStore, opts ...Option) *Service {
-	s := &Service{cfg: cfg, files: files, objects: objects, now: time.Now, rand: rand.Reader, log: slog.Default()}
+func NewService(cfg Config, d Deps, opts ...Option) *Service {
+	s := &Service{
+		cfg: cfg, files: d.Files, objects: d.Objects, events: d.Events, notifier: d.Notifier, hasher: d.Hasher,
+		now: time.Now, rand: rand.Reader, log: slog.Default(),
+	}
+	if s.events == nil {
+		s.events = nopEvents{}
+	}
+	if s.notifier == nil {
+		s.notifier = nopNotifier{}
+	}
 	for _, o := range opts {
 		o(s)
 	}
@@ -104,9 +136,6 @@ type UploadOutput struct {
 
 // CreateUpload は、リクエストを検証し、pending のファイルを保存して PUT URL を署名する。
 func (s *Service) CreateUpload(ctx context.Context, in UploadInput) (*UploadOutput, error) {
-	if in.Password != "" || in.NotifyTarget != "" {
-		return nil, newError(KindInvalidRequest, "password and notifyTarget are not supported yet")
-	}
 	if err := validateFilename(in.Filename); err != nil {
 		return nil, err
 	}
@@ -126,6 +155,13 @@ func (s *Service) CreateUpload(ctx context.Context, in UploadInput) (*UploadOutp
 	}
 	if in.MaxDownloads != nil && (*in.MaxDownloads < 1 || *in.MaxDownloads > s.cfg.MaxMaxDownloads) {
 		return nil, newError(KindInvalidRequest, "maxDownloads must be between 1 and "+strconv.FormatInt(s.cfg.MaxMaxDownloads, 10))
+	}
+	if err := s.validateNotifyTarget(in.NotifyTarget); err != nil {
+		return nil, err
+	}
+	passwordHash, err := s.hashPassword(in.Password)
+	if err != nil {
+		return nil, err
 	}
 	contentType := in.ContentType
 	if contentType == "" {
@@ -151,12 +187,15 @@ func (s *Service) CreateUpload(ctx context.Context, in UploadInput) (*UploadOutp
 		RequestedExpiresIn: expiresIn,
 		ExpiresAt:          now + int64(s.cfg.PendingGrace/time.Second),
 		MaxDownloads:       in.MaxDownloads,
+		PasswordHash:       passwordHash,
 		ManageSecretHash:   hash,
+		NotifyTarget:       in.NotifyTarget,
 		CreatedAt:          now,
 	}
 	if err := s.files.Create(ctx, f); err != nil {
 		return nil, err
 	}
+	s.record(ctx, f, EventCreated, nil)
 	url, err := s.objects.PresignPut(ctx, f.S3Key, f.Size, s.cfg.PutTTL)
 	if err != nil {
 		return nil, err
@@ -182,18 +221,12 @@ type CompleteOutput struct {
 	ExpiresAt int64
 }
 
-// CompleteUpload verifies the uploaded object and activates the file (D11).
-// The size check is the only server-side size enforcement on Floci (spike S4).
+// CompleteUpload は、アップロードされたオブジェクトを検証してファイルを有効化する(D11)。
+// サイズ検査は、Floci 上でサーバー側が行う唯一のサイズ強制である(スパイク S4)。
 func (s *Service) CompleteUpload(ctx context.Context, id, manageToken string) (*CompleteOutput, error) {
-	f, err := s.files.Get(ctx, id)
-	if errors.Is(err, ErrNotFound) {
-		return nil, newError(KindNotFound, "file not found")
-	}
+	f, err := s.authorize(ctx, id, manageToken)
 	if err != nil {
 		return nil, err
-	}
-	if !VerifyManageToken(f, manageToken) {
-		return nil, newError(KindUnauthorized, "invalid manage token")
 	}
 	switch f.Status {
 	case StatusActive:
@@ -237,10 +270,13 @@ func (s *Service) CompleteUpload(ctx context.Context, id, manageToken string) (*
 	if err != nil {
 		return nil, err
 	}
+	f.ExpiresAt = expiresAt
+	s.record(ctx, f, EventCompleted, nil)
 	return &CompleteOutput{ID: id, Status: StatusActive, ExpiresAt: expiresAt}, nil
 }
 
-// FileInfo is the receiver-facing metadata.
+// FileInfo は、受信者向けのメタデータである。パスワード保護されたファイルでは、
+// パスワードを検証するまで名前とサイズを伏せる(NFR-2)。
 type FileInfo struct {
 	ID               string
 	RequiresPassword bool
@@ -255,10 +291,14 @@ func (s *Service) GetFile(ctx context.Context, id string) (*FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &FileInfo{ID: f.FileID, Filename: f.Filename, Size: f.Size, ExpiresAt: f.ExpiresAt}, nil
+	info := &FileInfo{ID: f.FileID, RequiresPassword: f.RequiresPassword(), ExpiresAt: f.ExpiresAt}
+	if !info.RequiresPassword {
+		info.Filename, info.Size = f.Filename, f.Size
+	}
+	return info, nil
 }
 
-// DownloadOutput is a short-lived URL. Issuing it consumes one download (D6).
+// DownloadOutput は、短命な URL である。発行するとダウンロードを 1 回消費する(D6)。
 type DownloadOutput struct {
 	URL       string
 	Filename  string
@@ -266,17 +306,32 @@ type DownloadOutput struct {
 	ExpiresIn int64
 }
 
-// IssueDownload consumes one download atomically and presigns the GET URL.
-func (s *Service) IssueDownload(ctx context.Context, id string) (*DownloadOutput, error) {
-	if _, err := s.loadAvailable(ctx, id); err != nil {
+// IssueDownload は、(あれば)パスワードを検証し、ダウンロードを 1 回アトミックに
+// 消費して GET URL を署名する。パスワードが誤っていてもダウンロードは消費しない。
+func (s *Service) IssueDownload(ctx context.Context, id, password string) (*DownloadOutput, error) {
+	f, err := s.loadAvailable(ctx, id)
+	if err != nil {
 		return nil, err
 	}
 	now := s.now().Unix()
+	if f.Locked(now) {
+		return nil, newLockedError(f.LockedUntil - now)
+	}
+	if f.RequiresPassword() {
+		if err := s.checkPassword(ctx, f, password, now); err != nil {
+			return nil, err
+		}
+	}
+
 	updated, err := s.files.ConsumeDownload(ctx, id, now)
 	if errors.Is(err, ErrConditionFailed) {
-		// Re-read to report the precise reason (expired / exhausted / gone).
-		if _, rerr := s.loadAvailable(ctx, id); rerr != nil {
+		// 正確な理由(期限切れ / 回数上限 / ロック / 消滅)を報告するために再読み込みする。
+		cur, rerr := s.loadAvailable(ctx, id)
+		if rerr != nil {
 			return nil, rerr
+		}
+		if cur.Locked(now) {
+			return nil, newLockedError(cur.LockedUntil - now)
 		}
 		return nil, newError(KindInvalidState, "the file state changed, please retry")
 	}
@@ -291,6 +346,9 @@ func (s *Service) IssueDownload(ctx context.Context, id string) (*DownloadOutput
 			s.log.Warn("failed to shorten expiry", "file_id", id, "error", serr)
 		}
 	}
+	s.record(ctx, updated, EventDownloadIssued, map[string]string{"count": strconv.FormatInt(updated.DownloadCount, 10)})
+	s.notify(ctx, updated)
+
 	url, err := s.objects.PresignGet(ctx, updated.S3Key, updated.Filename, s.cfg.GetTTL)
 	if err != nil {
 		return nil, err
@@ -303,7 +361,110 @@ func (s *Service) IssueDownload(ctx context.Context, id string) (*DownloadOutput
 	}, nil
 }
 
-// loadAvailable returns an active, unexpired, non-exhausted file or a domain error.
+// checkPassword は、パスワードを検証し、失敗カウンタを維持する(AP5)。
+// パスワード未指定は、試行として数えずに拒否する。
+func (s *Service) checkPassword(ctx context.Context, f *File, password string, now int64) error {
+	if password == "" {
+		return newError(KindInvalidPassword, "a password is required")
+	}
+	if s.hasher == nil {
+		return errors.New("password hasher is not configured")
+	}
+	ok, err := s.hasher.Verify(f.PasswordHash, password)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		_, lockedUntil, ferr := s.files.RecordPasswordFailure(ctx, f.FileID, now,
+			s.cfg.MaxPasswordAttempts, int64(s.cfg.LockDuration/time.Second))
+		if ferr != nil {
+			return ferr
+		}
+		s.record(ctx, f, EventPasswordFailed, nil)
+		if lockedUntil > now {
+			return newLockedError(lockedUntil - now)
+		}
+		return newError(KindInvalidPassword, "incorrect password")
+	}
+	if f.FailedAttempts > 0 || f.LockedUntil != 0 {
+		if rerr := s.files.ResetPasswordFailures(ctx, f.FileID); rerr != nil {
+			s.log.Warn("failed to reset password failures", "file_id", f.FileID, "error", rerr)
+		}
+	}
+	return nil
+}
+
+// ManageOutput は、送信者向けのファイルの表示用データである。
+type ManageOutput struct {
+	ID               string
+	Status           Status
+	Filename         string
+	Size             int64
+	ExpiresAt        int64
+	MaxDownloads     *int64
+	DownloadCount    int64
+	RequiresPassword bool
+	Events           []Event
+}
+
+// GetManage は、ファイルの詳細と履歴を返す。認証は管理トークン。
+func (s *Service) GetManage(ctx context.Context, id, manageToken string) (*ManageOutput, error) {
+	f, err := s.authorize(ctx, id, manageToken)
+	if err != nil {
+		return nil, err
+	}
+	events, err := s.events.List(ctx, id, s.cfg.MaxEventsShown)
+	if err != nil {
+		return nil, err
+	}
+	return &ManageOutput{
+		ID: f.FileID, Status: f.Status, Filename: f.Filename, Size: f.Size, ExpiresAt: f.ExpiresAt,
+		MaxDownloads: f.MaxDownloads, DownloadCount: f.DownloadCount, RequiresPassword: f.RequiresPassword(),
+		Events: events,
+	}, nil
+}
+
+// Revoke は、ファイルのバイト列を削除し、deleted にする。冪等である。
+// 孤立オブジェクトを残さないよう、先に S3 を削除する(docs/architecture.md §3.3)。
+func (s *Service) Revoke(ctx context.Context, id, manageToken string) error {
+	f, err := s.authorize(ctx, id, manageToken)
+	if err != nil {
+		return err
+	}
+	if f.Status == StatusDeleted {
+		return nil
+	}
+	if err := s.objects.Delete(ctx, f.S3Key); err != nil {
+		return err
+	}
+	now := s.now().Unix()
+	err = s.files.MarkDeleted(ctx, id, ReasonRevoked, now, now+int64(s.cfg.TombstoneTTL/time.Second))
+	if errors.Is(err, ErrConditionFailed) {
+		return nil // 並行して削除済み
+	}
+	if err != nil {
+		return err
+	}
+	s.record(ctx, f, EventRevoked, nil)
+	return nil
+}
+
+// authorize は、ファイルを読み込み、管理トークンを(定数時間で)検証する。
+func (s *Service) authorize(ctx context.Context, id, manageToken string) (*File, error) {
+	f, err := s.files.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return nil, newError(KindNotFound, "file not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !VerifyManageToken(f, manageToken) {
+		return nil, newError(KindUnauthorized, "invalid manage token")
+	}
+	return f, nil
+}
+
+// loadAvailable は、active で期限内かつ回数上限に達していないファイルか、ドメインエラーを返す。
 func (s *Service) loadAvailable(ctx context.Context, id string) (*File, error) {
 	f, err := s.files.Get(ctx, id)
 	if errors.Is(err, ErrNotFound) {
@@ -322,6 +483,71 @@ func (s *Service) loadAvailable(ctx context.Context, id string) (*File, error) {
 		return nil, newError(KindExhausted, "the download limit has been reached")
 	}
 	return f, nil
+}
+
+// record は、履歴エントリを追加する。ベストエフォートで、失敗はログに出し、返さない。
+func (s *Service) record(ctx context.Context, f *File, t EventType, detail map[string]string) {
+	meta := requestMeta(ctx)
+	ua := meta.UserAgent
+	if len(ua) > 200 {
+		ua = ua[:200]
+	}
+	now := s.now()
+	e := &Event{
+		FileID:    f.FileID,
+		Type:      t,
+		At:        now,
+		IPHash:    hashIP(s.cfg.IPHashSalt, meta.IP),
+		UserAgent: ua,
+		Detail:    detail,
+		TTL:       now.Add(s.cfg.EventsExtraTTL).Unix(),
+	}
+	if f.ExpiresAt > 0 {
+		e.TTL = time.Unix(f.ExpiresAt, 0).Add(s.cfg.EventsExtraTTL).Unix()
+	}
+	if err := s.events.Put(ctx, e); err != nil {
+		s.log.Warn("failed to record event", "file_id", f.FileID, "type", string(t), "error", err)
+	}
+}
+
+// notify は、送信者が希望していれば、ダウンロードを通知する。ベストエフォート。
+func (s *Service) notify(ctx context.Context, f *File) {
+	if f.NotifyTarget == "" {
+		return
+	}
+	err := s.notifier.Notify(ctx, Notification{
+		FileID: f.FileID, Filename: f.Filename, Target: f.NotifyTarget,
+		DownloadCount: f.DownloadCount, MaxDownloads: f.MaxDownloads, At: s.now(),
+	})
+	if err != nil {
+		s.log.Warn("failed to send notification", "file_id", f.FileID, "error", err)
+	}
+}
+
+func (s *Service) hashPassword(password string) (string, error) {
+	if password == "" {
+		return "", nil
+	}
+	n := utf8.RuneCountInString(password)
+	if !utf8.ValidString(password) || n < s.cfg.MinPasswordLen || n > s.cfg.MaxPasswordLen {
+		return "", newError(KindInvalidRequest, "password must be between "+
+			strconv.Itoa(s.cfg.MinPasswordLen)+" and "+strconv.Itoa(s.cfg.MaxPasswordLen)+" characters")
+	}
+	if s.hasher == nil {
+		return "", errors.New("password hasher is not configured")
+	}
+	return s.hasher.Hash(password)
+}
+
+func (s *Service) validateNotifyTarget(target string) error {
+	if target == "" {
+		return nil
+	}
+	addr, err := mail.ParseAddress(target)
+	if err != nil || addr.Address != target || len(target) > 254 {
+		return newError(KindInvalidRequest, "notifyTarget must be a valid email address")
+	}
+	return nil
 }
 
 func validateFilename(name string) error {

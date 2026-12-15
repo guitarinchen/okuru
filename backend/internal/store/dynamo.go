@@ -29,10 +29,17 @@ type record struct {
 	ExpiresAt          int64  `dynamodbav:"expires_at"`
 	MaxDownloads       *int64 `dynamodbav:"max_downloads,omitempty"`
 	DownloadCount      int64  `dynamodbav:"download_count"`
+	PasswordHash       string `dynamodbav:"password_hash,omitempty"`
+	FailedAttempts     int64  `dynamodbav:"failed_attempts,omitempty"`
+	LockedUntil        int64  `dynamodbav:"locked_until,omitempty"`
 	ManageSecretHash   string `dynamodbav:"manage_secret_hash"`
+	NotifyTarget       string `dynamodbav:"notify_target,omitempty"`
 	CreatedAt          int64  `dynamodbav:"created_at"`
+	DeletedAt          int64  `dynamodbav:"deleted_at,omitempty"`
+	DeletedReason      string `dynamodbav:"deleted_reason,omitempty"`
 	GSI1PK             string `dynamodbav:"gsi1pk,omitempty"`
 	GSI1SK             int64  `dynamodbav:"gsi1sk,omitempty"`
+	TTL                int64  `dynamodbav:"ttl,omitempty"`
 }
 
 func toRecord(f *domain.File) record {
@@ -41,7 +48,8 @@ func toRecord(f *domain.File) record {
 		ContentType: f.ContentType, Size: f.Size, Encrypted: f.Encrypted,
 		RequestedExpiresIn: f.RequestedExpiresIn, ExpiresAt: f.ExpiresAt,
 		MaxDownloads: f.MaxDownloads, DownloadCount: f.DownloadCount,
-		ManageSecretHash: f.ManageSecretHash, CreatedAt: f.CreatedAt,
+		PasswordHash: f.PasswordHash, ManageSecretHash: f.ManageSecretHash,
+		NotifyTarget: f.NotifyTarget, CreatedAt: f.CreatedAt,
 		GSI1PK: sweepPartition, GSI1SK: f.ExpiresAt,
 	}
 }
@@ -52,7 +60,9 @@ func (r record) toFile() *domain.File {
 		ContentType: r.ContentType, Size: r.Size, Encrypted: r.Encrypted,
 		RequestedExpiresIn: r.RequestedExpiresIn, ExpiresAt: r.ExpiresAt,
 		MaxDownloads: r.MaxDownloads, DownloadCount: r.DownloadCount,
-		ManageSecretHash: r.ManageSecretHash, CreatedAt: r.CreatedAt,
+		PasswordHash: r.PasswordHash, FailedAttempts: r.FailedAttempts, LockedUntil: r.LockedUntil,
+		ManageSecretHash: r.ManageSecretHash, NotifyTarget: r.NotifyTarget, CreatedAt: r.CreatedAt,
+		DeletedAt: r.DeletedAt, DeletedReason: r.DeletedReason,
 	}
 }
 
@@ -120,16 +130,14 @@ func (s *Files) Get(ctx context.Context, id string) (*domain.File, error) {
 	return r.toFile(), nil
 }
 
-// Activate implements AP3.
+// Activate は AP3 を実装する。
 func (s *Files) Activate(ctx context.Context, id string, expiresAt, now int64) error {
 	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:           aws.String(s.table),
-		Key:                 key(id),
-		UpdateExpression:    aws.String("SET #status = :active, expires_at = :exp, gsi1sk = :exp"),
-		ConditionExpression: aws.String("#status = :pending AND expires_at > :now"),
-		ExpressionAttributeNames: map[string]string{
-			"#status": "status",
-		},
+		TableName:                aws.String(s.table),
+		Key:                      key(id),
+		UpdateExpression:         aws.String("SET #status = :active, expires_at = :exp, gsi1sk = :exp"),
+		ConditionExpression:      aws.String("#status = :pending AND expires_at > :now"),
+		ExpressionAttributeNames: map[string]string{"#status": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":active":  str(string(domain.StatusActive)),
 			":pending": str(string(domain.StatusPending)),
@@ -143,14 +151,16 @@ func (s *Files) Activate(ctx context.Context, id string, expiresAt, now int64) e
 	return err
 }
 
-// ConsumeDownload implements AP4. The password lock condition is added in Phase 2.
+// ConsumeDownload は AP4 を実装する。状態、期限、回数上限、ロックをすべて同じ条件付き書き込みで
+// 検査するので、同時リクエストでも max_downloads を超えない。
 func (s *Files) ConsumeDownload(ctx context.Context, id string, now int64) (*domain.File, error) {
 	out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:        aws.String(s.table),
 		Key:              key(id),
 		UpdateExpression: aws.String("ADD download_count :one"),
 		ConditionExpression: aws.String("#status = :active AND expires_at > :now " +
-			"AND (attribute_not_exists(max_downloads) OR download_count < max_downloads)"),
+			"AND (attribute_not_exists(max_downloads) OR download_count < max_downloads) " +
+			"AND (attribute_not_exists(locked_until) OR locked_until <= :now)"),
 		ExpressionAttributeNames: map[string]string{"#status": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":one":    num(1),
@@ -183,6 +193,76 @@ func (s *Files) ShortenExpiry(ctx context.Context, id string, soon int64) error 
 	})
 	if isConditionFailed(err) {
 		return nil // すでにそれより早く期限が来る
+	}
+	return err
+}
+
+// RecordPasswordFailure は AP5 を実装する。加算はアトミックで、カウンターが上限以上になったのを
+// 観測した側がロックを設定する(二重に設定しても無害)。
+func (s *Files) RecordPasswordFailure(ctx context.Context, id string, now, maxAttempts, lockSeconds int64) (int64, int64, error) {
+	out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 aws.String(s.table),
+		Key:                       key(id),
+		UpdateExpression:          aws.String("ADD failed_attempts :one"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":one": num(1)},
+		ReturnValues:              types.ReturnValueAllNew,
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	var r record
+	if err := attributevalue.UnmarshalMap(out.Attributes, &r); err != nil {
+		return 0, 0, err
+	}
+	if r.FailedAttempts < maxAttempts {
+		return r.FailedAttempts, 0, nil
+	}
+	lockedUntil := now + lockSeconds
+	_, err = s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:        aws.String(s.table),
+		Key:              key(id),
+		UpdateExpression: aws.String("SET locked_until = :until, failed_attempts = :zero"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":until": num(lockedUntil),
+			":zero":  num(0),
+		},
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return 0, lockedUntil, nil
+}
+
+// ResetPasswordFailures は、カウンターとロックを解除する。
+func (s *Files) ResetPasswordFailures(ctx context.Context, id string) error {
+	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 aws.String(s.table),
+		Key:                       key(id),
+		UpdateExpression:          aws.String("SET failed_attempts = :zero REMOVE locked_until"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":zero": num(0)},
+	})
+	return err
+}
+
+// MarkDeleted は AP7 を実装する。墓標を残し、スパースな掃除用インデックスからアイテムを外し
+// (cleanup から見えなくなる)、墓標を消す TTL を設定する。
+func (s *Files) MarkDeleted(ctx context.Context, id, reason string, now, ttl int64) error {
+	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(s.table),
+		Key:       key(id),
+		UpdateExpression: aws.String("SET #status = :deleted, deleted_at = :now, deleted_reason = :reason, #ttl = :ttl " +
+			"REMOVE gsi1pk, gsi1sk"),
+		ConditionExpression:      aws.String("attribute_exists(file_id) AND #status <> :deleted"),
+		ExpressionAttributeNames: map[string]string{"#status": "status", "#ttl": "ttl"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":deleted": str(string(domain.StatusDeleted)),
+			":now":     num(now),
+			":reason":  str(reason),
+			":ttl":     num(ttl),
+		},
+	})
+	if isConditionFailed(err) {
+		return domain.ErrConditionFailed
 	}
 	return err
 }

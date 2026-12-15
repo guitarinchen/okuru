@@ -10,120 +10,38 @@ import (
 	"time"
 
 	"okuru/backend/internal/domain"
+	"okuru/backend/internal/domain/domaintest"
 )
 
-// --- fakes ---------------------------------------------------------------
-
-type fakeFiles struct {
-	mu    sync.Mutex
-	items map[string]domain.File
-}
-
-func newFakeFiles() *fakeFiles { return &fakeFiles{items: map[string]domain.File{}} }
-
-func (s *fakeFiles) Create(_ context.Context, f *domain.File) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.items[f.FileID]; ok {
-		return domain.ErrConditionFailed
-	}
-	s.items[f.FileID] = *f
-	return nil
-}
-
-func (s *fakeFiles) Get(_ context.Context, id string) (*domain.File, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.items[id]
-	if !ok {
-		return nil, domain.ErrNotFound
-	}
-	return &f, nil
-}
-
-func (s *fakeFiles) Activate(_ context.Context, id string, expiresAt, now int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.items[id]
-	if !ok || f.Status != domain.StatusPending || f.ExpiresAt <= now {
-		return domain.ErrConditionFailed
-	}
-	f.Status = domain.StatusActive
-	f.ExpiresAt = expiresAt
-	s.items[id] = f
-	return nil
-}
-
-func (s *fakeFiles) ConsumeDownload(_ context.Context, id string, now int64) (*domain.File, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.items[id]
-	if !ok || f.Status != domain.StatusActive || f.ExpiresAt <= now || f.Exhausted() {
-		return nil, domain.ErrConditionFailed
-	}
-	f.DownloadCount++
-	s.items[id] = f
-	return &f, nil
-}
-
-func (s *fakeFiles) ShortenExpiry(_ context.Context, id string, soon int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f := s.items[id]
-	if f.ExpiresAt > soon {
-		f.ExpiresAt = soon
-		s.items[id] = f
-	}
-	return nil
-}
-
-type fakeObjects struct {
-	mu      sync.Mutex
-	sizes   map[string]int64
-	deleted []string
-}
-
-func newFakeObjects() *fakeObjects { return &fakeObjects{sizes: map[string]int64{}} }
-
-func (o *fakeObjects) PresignPut(_ context.Context, key string, size int64, _ time.Duration) (string, error) {
-	return "https://s3.test/put/" + key, nil
-}
-
-func (o *fakeObjects) PresignGet(_ context.Context, key, filename string, _ time.Duration) (string, error) {
-	return "https://s3.test/get/" + key + "?name=" + filename, nil
-}
-
-func (o *fakeObjects) Size(_ context.Context, key string) (int64, bool, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	n, ok := o.sizes[key]
-	return n, ok, nil
-}
-
-func (o *fakeObjects) Delete(_ context.Context, key string) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	delete(o.sizes, key)
-	o.deleted = append(o.deleted, key)
-	return nil
-}
-
-// --- helpers -------------------------------------------------------------
+// テスト用の固定入力であり、シークレットではない。
+const (
+	shortPassword = "1234567"     // betterleaks:allow
+	hashedLater   = "s3cret-pass" // betterleaks:allow
+	okPassword    = "password-ok" // betterleaks:allow
+)
 
 type env struct {
-	svc     *domain.Service
-	files   *fakeFiles
-	objects *fakeObjects
-	now     *atomic.Int64
+	svc      *domain.Service
+	files    *domaintest.Files
+	objects  *domaintest.Objects
+	events   *domaintest.Events
+	notifier *domaintest.Notifier
+	now      *atomic.Int64
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{files: newFakeFiles(), objects: newFakeObjects(), now: &atomic.Int64{}}
+	e := &env{
+		files: domaintest.NewFiles(), objects: domaintest.NewObjects(),
+		events: domaintest.NewEvents(), notifier: &domaintest.Notifier{}, now: &atomic.Int64{},
+	}
 	e.now.Store(1_800_000_000)
 	cfg := domain.DefaultConfig()
 	cfg.PublicBaseURL = "https://okuru.test"
-	e.svc = domain.NewService(cfg, e.files, e.objects,
+	cfg.IPHashSalt = "test-salt"
+	e.svc = domain.NewService(cfg, domain.Deps{
+		Files: e.files, Objects: e.objects, Events: e.events, Notifier: e.notifier, Hasher: domaintest.Hasher{},
+	},
 		domain.WithClock(func() time.Time { return time.Unix(e.now.Load(), 0) }),
 		domain.WithRand(rand.New(rand.NewSource(1))),
 	)
@@ -140,7 +58,7 @@ func kindOf(err error) domain.Kind {
 	return ""
 }
 
-// activeFile creates and completes an upload, returning its ID.
+// activeFile は、アップロードを作成して完了させ、その ID と管理トークンを返す。
 func (e *env) activeFile(t *testing.T, in domain.UploadInput) (id, token string) {
 	t.Helper()
 	ctx := context.Background()
@@ -148,7 +66,7 @@ func (e *env) activeFile(t *testing.T, in domain.UploadInput) (id, token string)
 	if err != nil {
 		t.Fatalf("CreateUpload: %v", err)
 	}
-	e.objects.sizes["files/"+out.ID] = in.Size
+	e.objects.Put("files/"+out.ID, in.Size)
 	if _, err := e.svc.CompleteUpload(ctx, out.ID, out.ManageToken); err != nil {
 		t.Fatalf("CompleteUpload: %v", err)
 	}
@@ -191,6 +109,10 @@ func TestCreateUpload_OK(t *testing.T) {
 
 func TestCreateUpload_Validation(t *testing.T) {
 	cfg := domain.DefaultConfig()
+	long := make([]byte, 129)
+	for i := range long {
+		long[i] = 'a'
+	}
 	tests := []struct {
 		name string
 		in   domain.UploadInput
@@ -205,7 +127,10 @@ func TestCreateUpload_Validation(t *testing.T) {
 		{"expires too long", domain.UploadInput{Filename: "a", Size: 1, ExpiresIn: i64(cfg.MaxExpiresIn + 1)}, domain.KindInvalidRequest},
 		{"max downloads 0", domain.UploadInput{Filename: "a", Size: 1, MaxDownloads: i64(0)}, domain.KindInvalidRequest},
 		{"max downloads 101", domain.UploadInput{Filename: "a", Size: 1, MaxDownloads: i64(101)}, domain.KindInvalidRequest},
-		{"password not supported yet", domain.UploadInput{Filename: "a", Size: 1, Password: "longenough"}, domain.KindInvalidRequest}, // betterleaks:allow
+		{"password too short", domain.UploadInput{Filename: "a", Size: 1, Password: shortPassword}, domain.KindInvalidRequest},
+		{"password too long", domain.UploadInput{Filename: "a", Size: 1, Password: string(long)}, domain.KindInvalidRequest},
+		{"notify not an email", domain.UploadInput{Filename: "a", Size: 1, NotifyTarget: "nope"}, domain.KindInvalidRequest},
+		{"notify with display name", domain.UploadInput{Filename: "a", Size: 1, NotifyTarget: "Me <me@example.com>"}, domain.KindInvalidRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -219,16 +144,36 @@ func TestCreateUpload_Validation(t *testing.T) {
 
 func TestCreateUpload_BoundaryValuesAccepted(t *testing.T) {
 	cfg := domain.DefaultConfig()
+	pw8 := "12345678"
+	pw128 := string(make([]byte, 0, 128))
+	for len(pw128) < 128 {
+		pw128 += "x"
+	}
 	for _, in := range []domain.UploadInput{
 		{Filename: "a", Size: cfg.MaxFileBytes},
 		{Filename: "a", Size: 1, ExpiresIn: i64(cfg.MinExpiresIn)},
 		{Filename: "a", Size: 1, ExpiresIn: i64(cfg.MaxExpiresIn)},
 		{Filename: "a", Size: 1, MaxDownloads: i64(1)},
 		{Filename: "a", Size: 1, MaxDownloads: i64(100)},
+		{Filename: "a", Size: 1, Password: pw8},
+		{Filename: "a", Size: 1, Password: pw128},
+		{Filename: "a", Size: 1, NotifyTarget: "me@example.com"},
 	} {
 		if _, err := newEnv(t).svc.CreateUpload(context.Background(), in); err != nil {
 			t.Errorf("%+v: unexpected error %v", in, err)
 		}
+	}
+}
+
+func TestCreateUpload_PasswordIsStoredHashedOnly(t *testing.T) {
+	e := newEnv(t)
+	out, err := e.svc.CreateUpload(context.Background(), domain.UploadInput{Filename: "a", Size: 1, Password: hashedLater})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _ := e.files.Get(context.Background(), out.ID)
+	if f.PasswordHash == "" || f.PasswordHash == hashedLater {
+		t.Errorf("PasswordHash = %q", f.PasswordHash)
 	}
 }
 
@@ -238,7 +183,7 @@ func TestCompleteUpload_Activates(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	out, _ := e.svc.CreateUpload(ctx, domain.UploadInput{Filename: "a", Size: 10, ExpiresIn: i64(600)})
-	e.objects.sizes["files/"+out.ID] = 10
+	e.objects.Put("files/"+out.ID, 10)
 	e.now.Add(30)
 
 	res, err := e.svc.CompleteUpload(ctx, out.ID, out.ManageToken)
@@ -281,12 +226,12 @@ func TestCompleteUpload_Errors(t *testing.T) {
 	t.Run("size mismatch deletes the object", func(t *testing.T) {
 		e := newEnv(t)
 		out, _ := e.svc.CreateUpload(ctx, domain.UploadInput{Filename: "a", Size: 5})
-		e.objects.sizes["files/"+out.ID] = 10
+		e.objects.Put("files/"+out.ID, 10)
 		if _, err := e.svc.CompleteUpload(ctx, out.ID, out.ManageToken); kindOf(err) != domain.KindInvalidRequest {
 			t.Errorf("kind = %q", kindOf(err))
 		}
-		if len(e.objects.deleted) != 1 || e.objects.deleted[0] != "files/"+out.ID {
-			t.Errorf("deleted = %v", e.objects.deleted)
+		if d := e.objects.Deleted(); len(d) != 1 || d[0] != "files/"+out.ID {
+			t.Errorf("deleted = %v", d)
 		}
 		f, _ := e.files.Get(ctx, out.ID)
 		if f.Status != domain.StatusPending {
@@ -296,7 +241,7 @@ func TestCompleteUpload_Errors(t *testing.T) {
 	t.Run("pending window expired", func(t *testing.T) {
 		e := newEnv(t)
 		out, _ := e.svc.CreateUpload(ctx, domain.UploadInput{Filename: "a", Size: 1})
-		e.objects.sizes["files/"+out.ID] = 1
+		e.objects.Put("files/"+out.ID, 1)
 		e.now.Add(3600)
 		if _, err := e.svc.CompleteUpload(ctx, out.ID, out.ManageToken); kindOf(err) != domain.KindExpired {
 			t.Errorf("kind = %q", kindOf(err))
@@ -333,13 +278,28 @@ func TestGetFile(t *testing.T) {
 	}
 }
 
+func TestGetFile_PasswordProtectedHidesNameAndSize(t *testing.T) {
+	e := newEnv(t)
+	id, _ := e.activeFile(t, domain.UploadInput{Filename: "secret-plan.pdf", Size: 1234, Password: okPassword})
+	info, err := e.svc.GetFile(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.RequiresPassword {
+		t.Error("RequiresPassword = false")
+	}
+	if info.Filename != "" || info.Size != 0 {
+		t.Errorf("name/size leaked before the password check: %+v", info)
+	}
+}
+
 func TestIssueDownload_ConsumesAndExhausts(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	id, _ := e.activeFile(t, domain.UploadInput{Filename: "a.txt", Size: 3, MaxDownloads: i64(2)})
 
 	for i := 0; i < 2; i++ {
-		out, err := e.svc.IssueDownload(ctx, id)
+		out, err := e.svc.IssueDownload(ctx, id, "")
 		if err != nil {
 			t.Fatalf("download %d: %v", i+1, err)
 		}
@@ -347,7 +307,7 @@ func TestIssueDownload_ConsumesAndExhausts(t *testing.T) {
 			t.Errorf("out = %+v", out)
 		}
 	}
-	if _, err := e.svc.IssueDownload(ctx, id); kindOf(err) != domain.KindExhausted {
+	if _, err := e.svc.IssueDownload(ctx, id, ""); kindOf(err) != domain.KindExhausted {
 		t.Errorf("3rd download: kind = %q, want exhausted", kindOf(err))
 	}
 	if _, err := e.svc.GetFile(ctx, id); kindOf(err) != domain.KindExhausted {
@@ -366,7 +326,7 @@ func TestIssueDownload_Unlimited(t *testing.T) {
 	e := newEnv(t)
 	id, _ := e.activeFile(t, domain.UploadInput{Filename: "a", Size: 1})
 	for i := 0; i < 20; i++ {
-		if _, err := e.svc.IssueDownload(context.Background(), id); err != nil {
+		if _, err := e.svc.IssueDownload(context.Background(), id, ""); err != nil {
 			t.Fatalf("download %d: %v", i+1, err)
 		}
 	}
@@ -376,7 +336,7 @@ func TestIssueDownload_Expired(t *testing.T) {
 	e := newEnv(t)
 	id, _ := e.activeFile(t, domain.UploadInput{Filename: "a", Size: 1, ExpiresIn: i64(60)})
 	e.now.Add(61)
-	if _, err := e.svc.IssueDownload(context.Background(), id); kindOf(err) != domain.KindExpired {
+	if _, err := e.svc.IssueDownload(context.Background(), id, ""); kindOf(err) != domain.KindExpired {
 		t.Errorf("kind = %q", kindOf(err))
 	}
 }
@@ -393,7 +353,7 @@ func TestIssueDownload_ConcurrentExactlyN(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := e.svc.IssueDownload(context.Background(), id)
+			_, err := e.svc.IssueDownload(context.Background(), id, "")
 			switch {
 			case err == nil:
 				ok.Add(1)

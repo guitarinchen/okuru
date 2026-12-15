@@ -1,106 +1,71 @@
 package handler_test
 
 import (
-	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"okuru/backend/internal/domain"
+	"okuru/backend/internal/domain/domaintest"
 	"okuru/backend/internal/handler"
 )
 
-// Minimal in-memory fakes (the domain package has its own, richer ones).
+// 固定のテスト入力であり、シークレットではない。
+const (
+	goodPassword  = "correct-password" // betterleaks:allow
+	wrongPassword = "wrong-password"   // betterleaks:allow
+)
 
-type files struct {
-	mu sync.Mutex
-	m  map[string]domain.File
+func pwBody(pw string) string { return fmt.Sprintf(`{"password":%q}`, pw) }
+
+func uploadBody(filename string, size int, pw string) string {
+	return fmt.Sprintf(`{"filename":%q,"size":%d,"password":%q}`, filename, size, pw)
 }
 
-func (s *files) Create(_ context.Context, f *domain.File) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.m[f.FileID] = *f
-	return nil
+type server struct {
+	h       http.Handler
+	objects *domaintest.Objects
+	events  *domaintest.Events
 }
-func (s *files) Get(_ context.Context, id string) (*domain.File, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.m[id]
-	if !ok {
-		return nil, domain.ErrNotFound
-	}
-	return &f, nil
-}
-func (s *files) Activate(_ context.Context, id string, exp, now int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f := s.m[id]
-	if f.Status != domain.StatusPending || f.ExpiresAt <= now {
-		return domain.ErrConditionFailed
-	}
-	f.Status, f.ExpiresAt = domain.StatusActive, exp
-	s.m[id] = f
-	return nil
-}
-func (s *files) ConsumeDownload(_ context.Context, id string, now int64) (*domain.File, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f := s.m[id]
-	if f.Status != domain.StatusActive || f.ExpiresAt <= now || f.Exhausted() {
-		return nil, domain.ErrConditionFailed
-	}
-	f.DownloadCount++
-	s.m[id] = f
-	return &f, nil
-}
-func (s *files) ShortenExpiry(context.Context, string, int64) error { return nil }
 
-type objects struct{ sizes map[string]int64 }
-
-func (o *objects) PresignPut(_ context.Context, k string, _ int64, _ time.Duration) (string, error) {
-	return "https://s3.test/put/" + k, nil
-}
-func (o *objects) PresignGet(_ context.Context, k, name string, _ time.Duration) (string, error) {
-	return "https://s3.test/get/" + k, nil
-}
-func (o *objects) Size(_ context.Context, k string) (int64, bool, error) {
-	n, ok := o.sizes[k]
-	return n, ok, nil
-}
-func (o *objects) Delete(context.Context, string) error { return nil }
-
-func newServer(t *testing.T) (http.Handler, *objects) {
+func newServer(t *testing.T) *server {
 	t.Helper()
-	obj := &objects{sizes: map[string]int64{}}
+	s := &server{objects: domaintest.NewObjects(), events: domaintest.NewEvents()}
 	cfg := domain.DefaultConfig()
 	cfg.PublicBaseURL = "https://okuru.test"
-	svc := domain.NewService(cfg, &files{m: map[string]domain.File{}}, obj)
+	cfg.IPHashSalt = "test-salt"
+	svc := domain.NewService(cfg, domain.Deps{
+		Files: domaintest.NewFiles(), Objects: s.objects, Events: s.events, Hasher: domaintest.Hasher{},
+	})
 	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	return handler.New(svc, log, handler.Options{AllowedOrigins: []string{"http://localhost:5173"}}), obj
+	s.h = handler.New(svc, log, handler.Options{AllowedOrigins: []string{"http://localhost:5173"}})
+	return s
 }
 
-func do(h http.Handler, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+func (s *server) do(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	s.h.ServeHTTP(rec, req)
 	return rec
+}
+
+func bearer(token string) map[string]string {
+	return map[string]string{"Authorization": "Bearer " + token}
 }
 
 func decode(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	var m map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
-		t.Fatalf("response is not JSON: %q", rec.Body.String())
+		t.Fatalf("response is not JSON (status %d): %q", rec.Code, rec.Body.String())
 	}
 	return m
 }
@@ -112,11 +77,35 @@ func errCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return code
 }
 
-func TestFullFlow(t *testing.T) {
-	h, obj := newServer(t)
+// upload は、アップロードを作成して完了させ、ID と管理トークンを返す。
+func (s *server) upload(t *testing.T, body string) (id, token string) {
+	t.Helper()
+	rec := s.do("POST", "/api/uploads", body, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	m := decode(t, rec)
+	id, token = m["id"].(string), m["manageToken"].(string)
+	s.objects.Put("files/"+id, int64(decodeSize(t, body)))
+	if rec := s.do("POST", "/api/uploads/"+id+"/complete", "", bearer(token)); rec.Code != http.StatusOK {
+		t.Fatalf("complete: %d %s", rec.Code, rec.Body)
+	}
+	return id, token
+}
 
-	// create
-	rec := do(h, "POST", "/api/uploads", `{"filename":"テスト.txt","size":5,"maxDownloads":1}`, nil)
+func decodeSize(t *testing.T, body string) float64 {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m["size"].(float64)
+}
+
+func TestFullFlow(t *testing.T) {
+	s := newServer(t)
+
+	rec := s.do("POST", "/api/uploads", `{"filename":"テスト.txt","size":5,"maxDownloads":1}`, nil)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body)
 	}
@@ -126,45 +115,161 @@ func TestFullFlow(t *testing.T) {
 	if !strings.HasPrefix(created["shareUrl"].(string), "https://okuru.test/s/") {
 		t.Errorf("shareUrl = %v", created["shareUrl"])
 	}
-	obj.sizes["files/"+id] = 5
+	s.objects.Put("files/"+id, 5)
 
-	// not downloadable before complete
-	if rec := do(h, "GET", "/api/files/"+id, "", nil); rec.Code != http.StatusNotFound {
+	if rec := s.do("GET", "/api/files/"+id, "", nil); rec.Code != http.StatusNotFound {
 		t.Errorf("pending GET: %d", rec.Code)
 	}
-
-	// complete requires the token
-	if rec := do(h, "POST", "/api/uploads/"+id+"/complete", "", nil); rec.Code != http.StatusUnauthorized {
+	if rec := s.do("POST", "/api/uploads/"+id+"/complete", "", nil); rec.Code != http.StatusUnauthorized {
 		t.Errorf("complete without token: %d", rec.Code)
 	}
-	if rec := do(h, "POST", "/api/uploads/"+id+"/complete", "", map[string]string{"Authorization": "Bearer " + id + ".bad"}); rec.Code != http.StatusUnauthorized {
+	if rec := s.do("POST", "/api/uploads/"+id+"/complete", "", bearer(id+".bad")); rec.Code != http.StatusUnauthorized {
 		t.Errorf("complete with bad token: %d", rec.Code)
 	}
-	rec = do(h, "POST", "/api/uploads/"+id+"/complete", "", map[string]string{"Authorization": "Bearer " + token})
+	rec = s.do("POST", "/api/uploads/"+id+"/complete", "", bearer(token))
 	if rec.Code != http.StatusOK || decode(t, rec)["status"] != "active" {
 		t.Fatalf("complete: %d %s", rec.Code, rec.Body)
 	}
 
-	// metadata
-	rec = do(h, "GET", "/api/files/"+id, "", nil)
+	rec = s.do("GET", "/api/files/"+id, "", nil)
 	meta := decode(t, rec)
 	if rec.Code != http.StatusOK || meta["filename"] != "テスト.txt" || meta["requiresPassword"] != false {
 		t.Errorf("GET: %d %v", rec.Code, meta)
 	}
 
-	// download once, then exhausted (410)
-	rec = do(h, "POST", "/api/files/"+id+"/download", "", nil)
+	rec = s.do("POST", "/api/files/"+id+"/download", "", nil) // パスワードなしならボディは不要
 	if rec.Code != http.StatusOK || decode(t, rec)["url"] == "" {
 		t.Fatalf("download: %d %s", rec.Code, rec.Body)
 	}
-	rec = do(h, "POST", "/api/files/"+id+"/download", "", nil)
+	rec = s.do("POST", "/api/files/"+id+"/download", "", nil)
 	if rec.Code != http.StatusGone || errCode(t, rec) != "exhausted" {
 		t.Errorf("2nd download: %d %s", rec.Code, rec.Body)
 	}
 }
 
+func TestPasswordFlow(t *testing.T) {
+	s := newServer(t)
+	id, _ := s.upload(t, uploadBody("secret.pdf", 7, goodPassword))
+
+	// メタデータは名前とサイズを隠す
+	meta := decode(t, s.do("GET", "/api/files/"+id, "", nil))
+	if meta["requiresPassword"] != true {
+		t.Errorf("requiresPassword = %v", meta["requiresPassword"])
+	}
+	if _, ok := meta["filename"]; ok {
+		t.Error("filename leaked for a password-protected file")
+	}
+	if _, ok := meta["size"]; ok {
+		t.Error("size leaked for a password-protected file")
+	}
+
+	for name, body := range map[string]string{"no body": "", "empty password": `{"password":""}`, "wrong": pwBody(wrongPassword)} {
+		rec := s.do("POST", "/api/files/"+id+"/download", body, nil)
+		if rec.Code != http.StatusForbidden || errCode(t, rec) != "invalid_password" {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	rec := s.do("POST", "/api/files/"+id+"/download", pwBody(goodPassword), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("correct password: %d %s", rec.Code, rec.Body)
+	}
+	if m := decode(t, rec); m["filename"] != "secret.pdf" || m["size"] != float64(7) {
+		t.Errorf("download = %v", m)
+	}
+}
+
+func TestLockedReturns423WithRetryAfter(t *testing.T) {
+	s := newServer(t)
+	id, _ := s.upload(t, uploadBody("secret.pdf", 7, goodPassword))
+
+	var rec *httptest.ResponseRecorder
+	for i := 0; i < 5; i++ {
+		rec = s.do("POST", "/api/files/"+id+"/download", pwBody(wrongPassword), nil)
+	}
+	if rec.Code != http.StatusLocked || errCode(t, rec) != "locked" {
+		t.Fatalf("5th failure: %d %s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "900" {
+		t.Errorf("Retry-After = %q, want 900", got)
+	}
+	e := decode(t, rec)["error"].(map[string]any)
+	if e["retryAfter"] != float64(900) {
+		t.Errorf("retryAfter = %v", e["retryAfter"])
+	}
+	// ロック中は正しいパスワードも拒否される
+	rec = s.do("POST", "/api/files/"+id+"/download", pwBody(goodPassword), nil)
+	if rec.Code != http.StatusLocked {
+		t.Errorf("correct password while locked: %d", rec.Code)
+	}
+}
+
+func TestManageAndRevoke(t *testing.T) {
+	s := newServer(t)
+	id, token := s.upload(t, fmt.Sprintf(`{"filename":"report.pdf","size":4,"maxDownloads":3,"password":%q}`, goodPassword))
+	s.do("POST", "/api/files/"+id+"/download", pwBody(goodPassword), map[string]string{"User-Agent": "UA-Test/1"})
+
+	// 認証
+	if rec := s.do("GET", "/api/files/"+id+"/manage", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("no token: %d", rec.Code)
+	}
+	if rec := s.do("GET", "/api/files/"+id+"/manage", "", bearer(id+".bad")); rec.Code != http.StatusUnauthorized {
+		t.Errorf("bad token: %d", rec.Code)
+	}
+
+	rec := s.do("GET", "/api/files/"+id+"/manage", "", bearer(token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manage: %d %s", rec.Code, rec.Body)
+	}
+	m := decode(t, rec)
+	if m["filename"] != "report.pdf" || m["downloadCount"] != float64(1) || m["maxDownloads"] != float64(3) ||
+		m["requiresPassword"] != true || m["status"] != "active" {
+		t.Errorf("manage = %v", m)
+	}
+	events := m["events"].([]any)
+	if len(events) != 3 {
+		t.Fatalf("events = %v", events)
+	}
+	newest := events[0].(map[string]any)
+	if newest["type"] != "download_issued" || newest["userAgent"] != "UA-Test/1" {
+		t.Errorf("newest event = %v", newest)
+	}
+	if h, _ := newest["ipHash"].(string); len(h) != 16 || strings.Contains(h, "192.0.2") {
+		t.Errorf("ipHash = %q (must be a 16-char hash, never the raw IP)", h)
+	}
+
+	// 失効
+	if rec := s.do("DELETE", "/api/files/"+id, "", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("revoke without token: %d", rec.Code)
+	}
+	if rec := s.do("DELETE", "/api/files/"+id, "", bearer(token)); rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke: %d %s", rec.Code, rec.Body)
+	}
+	if rec := s.do("DELETE", "/api/files/"+id, "", bearer(token)); rec.Code != http.StatusNoContent {
+		t.Errorf("revoke is idempotent: %d", rec.Code)
+	}
+	if s.objects.Has("files/" + id) {
+		t.Error("object not deleted")
+	}
+	if rec := s.do("GET", "/api/files/"+id, "", nil); rec.Code != http.StatusNotFound {
+		t.Errorf("GET after revoke: %d", rec.Code)
+	}
+	if rec := s.do("POST", "/api/files/"+id+"/download", pwBody(goodPassword), nil); rec.Code != http.StatusNotFound {
+		t.Errorf("download after revoke: %d", rec.Code)
+	}
+}
+
+func TestCreateWithNotifyTarget(t *testing.T) {
+	s := newServer(t)
+	if rec := s.do("POST", "/api/uploads", `{"filename":"a","size":1,"notifyTarget":"me@example.com"}`, nil); rec.Code != http.StatusCreated {
+		t.Errorf("valid notifyTarget: %d %s", rec.Code, rec.Body)
+	}
+	if rec := s.do("POST", "/api/uploads", `{"filename":"a","size":1,"notifyTarget":"not-an-email"}`, nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("invalid notifyTarget: %d", rec.Code)
+	}
+}
+
 func TestErrors(t *testing.T) {
-	h, _ := newServer(t)
+	s := newServer(t)
 	tests := []struct {
 		name, method, path, body string
 		wantStatus               int
@@ -176,11 +281,13 @@ func TestErrors(t *testing.T) {
 		{"unknown field", "POST", "/api/uploads", `{"filename":"a","size":1,"x":1}`, 400, "invalid_request"},
 		{"missing filename", "POST", "/api/uploads", `{"size":1}`, 400, "invalid_request"},
 		{"too large", "POST", "/api/uploads", `{"filename":"a","size":104857601}`, 413, "payload_too_large"},
-		{"password not yet supported", "POST", "/api/uploads", `{"filename":"a","size":1,"password":"password123"}`, 400, "invalid_request"}, // betterleaks:allow
+		{"password too short", "POST", "/api/uploads", uploadBody("a", 1, "short"), 400, "invalid_request"},
+		{"download bad json", "POST", "/api/files/x/download", "{", 400, "invalid_request"},
+		{"manage unknown file", "GET", "/api/files/missing/manage", "", 401, "unauthorized"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := do(h, tt.method, tt.path, tt.body, nil)
+			rec := s.do(tt.method, tt.path, tt.body, nil)
 			if rec.Code != tt.wantStatus || errCode(t, rec) != tt.wantCode {
 				t.Errorf("got %d %q, want %d %q (%s)", rec.Code, errCode(t, rec), tt.wantStatus, tt.wantCode, rec.Body)
 			}
@@ -189,25 +296,24 @@ func TestErrors(t *testing.T) {
 }
 
 func TestHeadersAndCORS(t *testing.T) {
-	h, _ := newServer(t)
+	s := newServer(t)
 
-	rec := do(h, "GET", "/api/health", "", nil)
+	rec := s.do("GET", "/api/health", "", nil)
 	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" ||
 		rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Request-Id") == "" {
 		t.Errorf("headers = %v", rec.Header())
 	}
-	if rec2 := do(h, "GET", "/api/health", "", nil); rec2.Header().Get("X-Request-Id") == rec.Header().Get("X-Request-Id") {
+	if rec2 := s.do("GET", "/api/health", "", nil); rec2.Header().Get("X-Request-Id") == rec.Header().Get("X-Request-Id") {
 		t.Error("request IDs must be unique per request")
 	}
 
-	// allowed origin: preflight + simple request
-	rec = do(h, "OPTIONS", "/api/uploads", "", map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
+	rec = s.do("OPTIONS", "/api/uploads", "", map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
 	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:5173" ||
-		!strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
+		!strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), "Authorization") ||
+		!strings.Contains(rec.Header().Get("Access-Control-Allow-Methods"), "DELETE") {
 		t.Errorf("preflight: %d %v", rec.Code, rec.Header())
 	}
-	// other origin: no CORS headers
-	rec = do(h, "GET", "/api/health", "", map[string]string{"Origin": "https://evil.example"})
+	rec = s.do("GET", "/api/health", "", map[string]string{"Origin": "https://evil.example"})
 	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Errorf("unexpected CORS header for a disallowed origin")
 	}

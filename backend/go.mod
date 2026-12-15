@@ -9,8 +9,10 @@ require (
 	github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue v1.21.30
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0
+	github.com/aws/aws-sdk-go-v2/service/sns v1.50.0
 	github.com/aws/smithy-go v1.31.0
 	github.com/awslabs/aws-lambda-go-api-proxy v0.16.2
+	golang.org/x/crypto v0.61.0
 )
 
 require (
@@ -30,4 +32,5 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )

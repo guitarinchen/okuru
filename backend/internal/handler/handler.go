@@ -8,8 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,18 +27,19 @@ type Options struct {
 
 type api struct {
 	svc *domain.Service
-	log *slog.Logger
 }
 
-// New builds the HTTP handler with request IDs, structured logging, security headers and CORS.
+// New は、リクエスト ID、構造化ログ、セキュリティヘッダー、CORS を備えた HTTP ハンドラーを作る。
 func New(svc *domain.Service, log *slog.Logger, opts Options) http.Handler {
-	a := &api{svc: svc, log: log}
+	a := &api{svc: svc}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", a.health)
 	mux.HandleFunc("POST /api/uploads", a.createUpload)
 	mux.HandleFunc("POST /api/uploads/{id}/complete", a.completeUpload)
 	mux.HandleFunc("GET /api/files/{id}", a.getFile)
 	mux.HandleFunc("POST /api/files/{id}/download", a.download)
+	mux.HandleFunc("GET /api/files/{id}/manage", a.manage)
+	mux.HandleFunc("DELETE /api/files/{id}", a.revoke)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, domain.KindNotFound, "not found")
 	})
@@ -44,7 +48,7 @@ func New(svc *domain.Service, log *slog.Logger, opts Options) http.Handler {
 	for _, o := range opts.AllowedOrigins {
 		origins[o] = true
 	}
-	return requestID(logging(log, securityHeaders(cors(origins, mux))))
+	return requestID(logging(log, securityHeaders(cors(origins, requestMeta(mux)))))
 }
 
 // --- handlers ------------------------------------------------------------
@@ -124,9 +128,20 @@ func (a *api) getFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
+type downloadRequest struct {
+	Password string `json:"password"`
+}
+
 func (a *api) download(w http.ResponseWriter, r *http.Request) {
+	var req downloadRequest
+	// ボディは任意(パスワードなしのファイルでは不要)。
+	if r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
 	id := r.PathValue("id")
-	out, err := a.svc.IssueDownload(r.Context(), id)
+	out, err := a.svc.IssueDownload(r.Context(), id, req.Password)
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -137,25 +152,91 @@ func (a *api) download(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// --- errors --------------------------------------------------------------
+func (a *api) manage(w http.ResponseWriter, r *http.Request) {
+	token, ok := bearerToken(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, domain.KindUnauthorized, "manage token required")
+		return
+	}
+	out, err := a.svc.GetManage(r.Context(), r.PathValue("id"), token)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	events := make([]map[string]any, 0, len(out.Events))
+	for _, e := range out.Events {
+		item := map[string]any{"type": e.Type, "at": e.At.UTC().Format(time.RFC3339)}
+		if e.IPHash != "" {
+			item["ipHash"] = e.IPHash
+		}
+		if e.UserAgent != "" {
+			item["userAgent"] = e.UserAgent
+		}
+		events = append(events, item)
+	}
+	body := map[string]any{
+		"id":               out.ID,
+		"status":           out.Status,
+		"filename":         out.Filename,
+		"size":             out.Size,
+		"expiresAt":        isoTime(out.ExpiresAt),
+		"downloadCount":    out.DownloadCount,
+		"requiresPassword": out.RequiresPassword,
+		"events":           events,
+	}
+	if out.MaxDownloads != nil {
+		body["maxDownloads"] = *out.MaxDownloads
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+func (a *api) revoke(w http.ResponseWriter, r *http.Request) {
+	token, ok := bearerToken(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, domain.KindUnauthorized, "manage token required")
+		return
+	}
+	id := r.PathValue("id")
+	if err := a.svc.Revoke(r.Context(), id, token); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	log(r).Info("file_deleted", "event", "file_deleted", "file_id", id, "reason", domain.ReasonRevoked)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- エラー --------------------------------------------------------------
 
 var statusByKind = map[domain.Kind]int{
 	domain.KindInvalidRequest:  http.StatusBadRequest,
 	domain.KindUnauthorized:    http.StatusUnauthorized,
+	domain.KindInvalidPassword: http.StatusForbidden,
 	domain.KindNotFound:        http.StatusNotFound,
 	domain.KindInvalidState:    http.StatusConflict,
 	domain.KindExpired:         http.StatusGone,
 	domain.KindExhausted:       http.StatusGone,
 	domain.KindPayloadTooLarge: http.StatusRequestEntityTooLarge,
+	domain.KindLocked:          http.StatusLocked,
 }
 
 func (a *api) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var de *domain.Error
 	if errors.As(err, &de) {
-		writeJSONError(w, statusByKind[de.Kind], de.Kind, de.Message)
+		status, ok := statusByKind[de.Kind]
+		if !ok {
+			status = http.StatusInternalServerError
+		}
+		if de.Kind == domain.KindLocked {
+			w.Header().Set("Retry-After", strconv.FormatInt(de.RetryAfter, 10))
+			writeJSON(w, status, map[string]any{"error": map[string]any{
+				"code": de.Kind, "message": de.Message, "retryAfter": de.RetryAfter,
+			}})
+			return
+		}
+		writeJSONError(w, status, de.Kind, de.Message)
 		return
 	}
-	// Unexpected: log details, never leak them to the client.
+	// 想定外のエラー: 詳細はログに出し、クライアントには漏らさない。
 	log(r).Error("internal error", "error", err.Error())
 	writeJSONError(w, http.StatusInternalServerError, domain.KindInternal, "internal server error")
 }
@@ -174,7 +255,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
 		writeJSONError(w, http.StatusBadRequest, domain.KindInvalidRequest, "invalid JSON body")
 		return false
 	}
@@ -208,9 +289,8 @@ func log(r *http.Request) *slog.Logger {
 
 func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := newRequestID()
-		w.Header().Set("X-Request-Id", id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), loggerKey, slog.Default().With("request_id", id))))
+		w.Header().Set("X-Request-Id", newRequestID())
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -224,8 +304,9 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
-// logging attaches the configured logger (with request_id) and logs one line per request.
-// The Authorization header and request bodies are never logged.
+// logging は、request_id を持つロガーを付与し、リクエストごとに 1 行ログを出す。
+// Authorization ヘッダー(管理トークン)、リクエストボディ(パスワード)、クエリ文字列は
+// 決してログに出さない。管理トークンはヘッダーでのみ送られ、パスには入らない。
 func logging(base *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l := base.With("request_id", w.Header().Get("X-Request-Id"))
@@ -235,6 +316,20 @@ func logging(base *slog.Logger, next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 		l.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds())
+	})
+}
+
+// requestMeta passes the caller's IP and user agent to the domain (for hashed history only).
+// Only the connection's address is used; X-Forwarded-For is client-controlled and ignored.
+// Behind API Gateway the Lambda adapter sets RemoteAddr to the real source IP.
+func requestMeta(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			ip = r.RemoteAddr
+		}
+		ctx := domain.WithRequestMeta(r.Context(), domain.RequestMeta{IP: ip, UserAgent: r.UserAgent()})
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -256,10 +351,12 @@ func cors(allowed map[string]bool, next http.Handler) http.Handler {
 			if r.Method == http.MethodOptions {
 				h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				h.Set("Access-Control-Expose-Headers", "Retry-After, X-Request-Id")
 				h.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+			h.Set("Access-Control-Expose-Headers", "Retry-After, X-Request-Id")
 		}
 		next.ServeHTTP(w, r)
 	})

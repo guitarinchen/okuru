@@ -15,10 +15,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/awslabs/aws-lambda-go-api-proxy/httpadapter"
 
 	"okuru/backend/internal/domain"
 	"okuru/backend/internal/handler"
+	"okuru/backend/internal/notify"
+	"okuru/backend/internal/password"
 	"okuru/backend/internal/store"
 )
 
@@ -62,12 +65,21 @@ func build(ctx context.Context, log *slog.Logger) (http.Handler, error) {
 	cfg.PutTTL = time.Duration(envInt("APP_PRESIGN_PUT_TTL", int64(cfg.PutTTL/time.Second))) * time.Second
 	cfg.GetTTL = time.Duration(envInt("APP_PRESIGN_GET_TTL", int64(cfg.GetTTL/time.Second))) * time.Second
 	cfg.PublicBaseURL = strings.TrimRight(envStr("APP_PUBLIC_BASE_URL", "http://localhost:5173"), "/")
+	cfg.IPHashSalt = mustEnv("APP_IP_HASH_SALT")
 
-	svc := domain.NewService(cfg,
-		store.NewFiles(ddb, mustEnv("APP_FILES_TABLE")),
-		store.NewObjects(s3c, mustEnv("APP_FILES_BUCKET")),
-		domain.WithLogger(log),
-	)
+	// With a topic ARN notifications go to SNS; otherwise they are only logged (local default).
+	var notifier domain.Notifier = notify.Log{Logger: log}
+	if arn := os.Getenv("APP_NOTIFY_TOPIC_ARN"); arn != "" {
+		notifier = notify.NewSNS(sns.NewFromConfig(awsCfg), arn)
+	}
+
+	svc := domain.NewService(cfg, domain.Deps{
+		Files:    store.NewFiles(ddb, mustEnv("APP_FILES_TABLE")),
+		Objects:  store.NewObjects(s3c, mustEnv("APP_FILES_BUCKET")),
+		Events:   store.NewEvents(ddb, mustEnv("APP_EVENTS_TABLE")),
+		Notifier: notifier,
+		Hasher:   password.New(),
+	}, domain.WithLogger(log))
 
 	var origins []string
 	for _, o := range strings.Split(os.Getenv("APP_CORS_ORIGINS"), ",") {
