@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the `api` Lambda (provided.al2023) into backend/build/api.zip.
+# Build the Lambdas (provided.al2023) into backend/build/{api,cleanup,finalize}.zip.
 # Usage: scripts/build-lambda.sh [x86_64|arm64]   (default x86_64, must match the Terraform `architecture` variable)
 set -euo pipefail
 
@@ -12,11 +12,12 @@ esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/backend/build"
-mkdir -p "$out/api"
 
-(cd "$root/backend" && GOOS=linux GOARCH=$goarch CGO_ENABLED=0 \
-  go build -trimpath -tags lambda.norpc -ldflags="-s -w" -o "$out/api/bootstrap" ./cmd/api)
-
-rm -f "$out/api.zip"
-(cd "$out/api" && zip -q ../api.zip bootstrap)
-echo "built $out/api.zip ($arch)"
+for name in api cleanup finalize; do
+  mkdir -p "$out/$name"
+  (cd "$root/backend" && GOOS=linux GOARCH=$goarch CGO_ENABLED=0 \
+    go build -trimpath -tags lambda.norpc -ldflags="-s -w" -o "$out/$name/bootstrap" "./cmd/$name")
+  rm -f "$out/$name.zip"
+  (cd "$out/$name" && zip -q "../$name.zip" bootstrap)
+  echo "built $out/$name.zip ($arch)"
+done

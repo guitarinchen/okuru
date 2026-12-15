@@ -136,6 +136,42 @@ check "size over limit -> 413" 413 "$(curl -s -o /dev/null -w '%{http_code}' -X 
 check "unknown file -> 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/doesnotexist")"
 check "request id header" 1 "$(curl -s -D - -o /dev/null "$api/api/health" | grep -ci '^x-request-id')"
 
+echo "== finalize (SHA-256 is recorded asynchronously via S3 -> SQS -> Lambda) =="
+want=$(sha256sum "$tmp/in.bin" | cut -d' ' -f1)
+got=""
+for _ in $(seq 1 30); do
+  got=$(curl -s "$api/api/files/$id/manage" -H "Authorization: Bearer $token" | jq -r '.sha256 // ""')
+  [ -n "$got" ] && break
+  sleep 2
+done
+check "sha256 recorded by finalize" "$want" "$got"
+
+echo "== cleanup (expiry 60 s; set SKIP_CLEANUP=1 to skip the wait) =="
+if [ -z "${SKIP_CLEANUP:-}" ]; then
+  cbody=$(jq -n '{filename:"short-lived.bin", size:4096, expiresIn:60}')
+  cjson=$(curl -s -X POST "$api/api/uploads" -H 'Content-Type: application/json' -d "$cbody")
+  cid=$(echo "$cjson" | jq -r .id); ctoken=$(echo "$cjson" | jq -r .manageToken)
+  curl -s -o /dev/null -X PUT "$(echo "$cjson" | jq -r .upload.url)" --data-binary @"$tmp/in.bin"
+  check "complete (short-lived)" 200 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads/$cid/complete" -H "Authorization: Bearer $ctoken")"
+  echo "waiting 65 s for the file to expire..."
+  sleep 65
+  check "expired file -> 410 before cleanup" 410 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/$cid")"
+  export AWS_ENDPOINT_URL="${AWS_ENDPOINT_URL:-http://localhost:4566}" AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+  fn=$(terraform -chdir="$root/infra/terraform/envs/local" output -raw cleanup_function 2>/dev/null)
+  if [ -n "$fn" ] && command -v aws >/dev/null; then
+    aws lambda invoke --function-name "$fn" --payload '{}' --cli-binary-format raw-in-base64-out "$tmp/cleanup.out" >/dev/null 2>&1
+    check "cleanup marked the file deleted" deleted "$(curl -s "$api/api/files/$cid/manage" -H "Authorization: Bearer $ctoken" | jq -r .status)"
+    check "deleted reason" expired "$(curl -s "$api/api/files/$cid/manage" -H "Authorization: Bearer $ctoken" | jq -r .deletedReason)"
+    if aws s3api head-object --bucket "$bucket" --key "files/$cid" >/dev/null 2>&1; then
+      fail "cleanup left the object in S3"
+    else
+      pass "cleanup removed the object from S3"
+    fi
+  else
+    fail "cleanup function or aws CLI not available"
+  fi
+fi
+
 echo
 [ "$fails" -eq 0 ] && echo "ALL PASSED" || echo "$fails FAILED"
 exit "$fails"

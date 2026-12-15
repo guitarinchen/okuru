@@ -23,6 +23,16 @@ variable "lambda_zip" {
   description = "Built by scripts/build-lambda.sh."
 }
 
+variable "cleanup_zip" {
+  type    = string
+  default = "../../../../backend/build/cleanup.zip"
+}
+
+variable "finalize_zip" {
+  type    = string
+  default = "../../../../backend/build/finalize.zip"
+}
+
 variable "web_origin" {
   type        = string
   default     = "http://localhost:5173"
@@ -46,6 +56,8 @@ provider "aws" {
     iam          = var.endpoint
     sts          = var.endpoint
     sns          = var.endpoint
+    sqs          = var.endpoint
+    scheduler    = var.endpoint
   }
 }
 
@@ -79,6 +91,20 @@ module "api" {
   cors_allowed_origins = [var.web_origin]
 }
 
+module "workers" {
+  source = "../../modules/workers"
+
+  name_prefix       = "okuru-local"
+  cleanup_zip       = var.cleanup_zip
+  finalize_zip      = var.finalize_zip
+  files_bucket_name = module.storage.bucket_name
+  files_bucket_arn  = module.storage.bucket_arn
+  files_table_name  = module.storage.files_table_name
+  files_table_arn   = module.storage.files_table_arn
+  events_table_name = module.storage.events_table_name
+  events_table_arn  = module.storage.events_table_arn
+}
+
 output "api_id" {
   value = module.api.api_id
 }
@@ -90,4 +116,12 @@ output "api_base_url" {
 
 output "files_bucket" {
   value = module.storage.bucket_name
+}
+
+output "cleanup_function" {
+  value = module.workers.cleanup_function_name
+}
+
+output "finalize_queue_url" {
+  value = module.workers.finalize_queue_url
 }
