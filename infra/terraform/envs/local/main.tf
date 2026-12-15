@@ -45,6 +45,7 @@ provider "aws" {
     apigatewayv2 = var.endpoint
     iam          = var.endpoint
     sts          = var.endpoint
+    sns          = var.endpoint
   }
 }
 
@@ -55,10 +56,18 @@ module "storage" {
   cors_allowed_origins = [var.web_origin]
 }
 
+module "notify" {
+  source = "../../modules/notify"
+
+  name_prefix = "okuru-local"
+}
+
 module "api" {
   source = "../../modules/api"
 
   name_prefix          = "okuru-local"
+  notify_topic_arn     = module.notify.topic_arn
+  ip_hash_salt         = "local-dev-salt" # シークレットではない: ローカル専用。AWS では SSM から読む(Phase 4)
   lambda_zip           = var.lambda_zip
   files_bucket_name    = module.storage.bucket_name
   files_bucket_arn     = module.storage.bucket_arn

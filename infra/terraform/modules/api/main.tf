@@ -31,9 +31,23 @@ variable "architecture" {
   }
 }
 
+# argon2id は 1 ハッシュあたり 64 MiB を使う。Lambda の CPU はメモリに比例するため、メモリを増やすとハッシュも速くなる。
+# AWS 上で調整する(docs/architecture.md)。
 variable "memory_size" {
   type    = number
-  default = 256
+  default = 512
+}
+
+variable "notify_topic_arn" {
+  type        = string
+  default     = ""
+  description = "SNS topic for download notifications. Empty means notifications are only logged."
+}
+
+variable "ip_hash_salt" {
+  type        = string
+  sensitive   = true
+  description = "Salt for hashing client IPs in the history (NFR-4)."
 }
 
 variable "timeout" {
@@ -119,6 +133,16 @@ data "aws_iam_policy_document" "api" {
     resources = ["${var.files_bucket_arn}/files/*"]
   }
 
+  dynamic "statement" {
+    for_each = var.notify_topic_arn == "" ? [] : [var.notify_topic_arn]
+
+    content {
+      sid       = "Notify"
+      actions   = ["sns:Publish"]
+      resources = [statement.value]
+    }
+  }
+
   statement {
     sid       = "Logs"
     actions   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
@@ -151,7 +175,9 @@ resource "aws_lambda_function" "api" {
         APP_EVENTS_TABLE    = var.events_table_name
         APP_PUBLIC_BASE_URL = var.public_base_url
         APP_CORS_ORIGINS    = join(",", var.cors_allowed_origins)
+        APP_IP_HASH_SALT    = var.ip_hash_salt
       },
+      var.notify_topic_arn == "" ? {} : { APP_NOTIFY_TOPIC_ARN = var.notify_topic_arn },
       var.extra_environment,
     )
   }
