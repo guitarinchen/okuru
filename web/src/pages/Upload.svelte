@@ -161,11 +161,25 @@
       ondragleave={() => (dragging = false)}
       ondrop={onDrop}
     >
-      <input id="file" type="file" bind:this={fileInput} onchange={onFileChange} disabled={busy} required />
+      <!-- ネイティブのコントロールはブラウザの言語で文言("Choose file" / "No file chosen")を表示するため、
+           視覚的に隠し(フォーカスと検証は有効のまま)、この label をボタンとして使う。 -->
+      <input
+        id="file"
+        class="visually-hidden"
+        type="file"
+        bind:this={fileInput}
+        onchange={onFileChange}
+        disabled={busy}
+        required
+      />
       {#if file}
         <p class="filename">{file.name}</p>
         <p class="hint">{formatBytes(file.size)}</p>
-      {:else}
+      {/if}
+      <label for="file" class="button secondary" class:disabled={busy}>
+        {file ? t('upload.chooseOther') : t('upload.choose')}
+      </label>
+      {#if !file}
         <p class="hint">{t('upload.dropHint')}</p>
       {/if}
     </div>

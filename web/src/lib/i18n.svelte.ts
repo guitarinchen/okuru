@@ -15,7 +15,9 @@ const ja = {
 
   'upload.title': 'ファイルを送る',
   'upload.file': 'ファイル(最大 {max})',
-  'upload.dropHint': 'ここにファイルをドロップ、またはクリックして選択',
+  'upload.choose': 'ファイルを選択',
+  'upload.chooseOther': 'ファイルを変更',
+  'upload.dropHint': 'またはここにファイルをドロップ',
   'upload.tooLarge': 'ファイルサイズが上限({max})を超えています。',
   'upload.expires': '有効期限',
   'upload.limit': 'ダウンロード回数を制限する',
@@ -110,7 +112,9 @@ const en: Record<Key, string> = {
 
   'upload.title': 'Send a file',
   'upload.file': 'File (up to {max})',
-  'upload.dropHint': 'Drop a file here, or click to choose one',
+  'upload.choose': 'Choose a file',
+  'upload.chooseOther': 'Choose another file',
+  'upload.dropHint': 'or drop a file here',
   'upload.tooLarge': 'The file is larger than the limit ({max}).',
   'upload.expires': 'Expires after',
   'upload.limit': 'Limit the number of downloads',
