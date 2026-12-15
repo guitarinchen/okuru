@@ -1,0 +1,20 @@
+{
+	admin off
+	auto_https off
+}
+
+:5173 {
+	root * /srv
+	encode gzip
+
+	# API は同一オリジンで受け、API Gateway へ転送する(開発時の Vite のプロキシと同じ役割)
+	handle /api/* {
+		import /shared/api.caddy
+	}
+
+	# 管理リンク(/m/{id}.{secret})のような SPA のパスは index.html を返す
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}
