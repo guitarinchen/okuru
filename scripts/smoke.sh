@@ -136,6 +136,25 @@ check "size over limit -> 413" 413 "$(curl -s -o /dev/null -w '%{http_code}' -X 
 check "unknown file -> 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/doesnotexist")"
 check "request id header" 1 "$(curl -s -D - -o /dev/null "$api/api/health" | grep -ci '^x-request-id')"
 
+echo "== notification e-mail (api -> SNS -> mailer Lambda -> SES) =="
+nbody=$(jq -n '{filename:"notify.bin", size:4096, expiresIn:300, notifyTarget:"sender@example.com"}')
+njson=$(curl -s -X POST "$api/api/uploads" -H 'Content-Type: application/json' -d "$nbody")
+nid=$(echo "$njson" | jq -r .id); ntoken=$(echo "$njson" | jq -r .manageToken)
+curl -s -o /dev/null -X PUT "$(echo "$njson" | jq -r .upload.url)" --data-binary @"$tmp/in.bin"
+check "complete (notify)" 200 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads/$nid/complete" -H "Authorization: Bearer $ntoken")"
+check "download (notify)" 200 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/files/$nid/download")"
+if command -v aws >/dev/null; then
+  export AWS_ENDPOINT_URL="${AWS_ENDPOINT_URL:-http://localhost:4566}" AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+  sent=""
+  for _ in $(seq 1 20); do
+    sent=$(aws logs filter-log-events --log-group-name /aws/lambda/okuru-local-mailer --filter-pattern "\"$nid\"" \
+      --query 'events[].message' --output text 2>/dev/null | grep -c 'notification e-mail sent')
+    [ "${sent:-0}" -ge 1 ] && break
+    sleep 2
+  done
+  check "mailer sent the notification e-mail" 1 "$([ "${sent:-0}" -ge 1 ] && echo 1 || echo 0)"
+fi
+
 echo "== finalize (SHA-256 is recorded asynchronously via S3 -> SQS -> Lambda) =="
 want=$(sha256sum "$tmp/in.bin" | cut -d' ' -f1)
 got=""

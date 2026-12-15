@@ -42,7 +42,7 @@ flowchart LR
 | Lambda `finalize`(Phase 3) | S3 イベントを受けて SHA-256 計算などの後処理 | SQS 経由 |
 | DynamoDB `files` / `events` | メタデータと履歴 | `docs/data-model.md` |
 | S3 | ファイル実体 | 非公開、SSE-S3、CORS、Lifecycle |
-| SNS | ダウンロード通知 | 本番は SES でメール。ローカルはログ出力で代替 |
+| SNS + Lambda `mailer` + SES | ダウンロード通知 | api が SNS に発行し、`mailer` が購読して SES で送信する。Floci でも同じ経路で動く(SES の送信元は検証済みアイデンティティが必要)。`APP_NOTIFY_TOPIC_ARN` が未設定の環境では、ログ出力だけを行う |
 
 ## 3. 主要フロー
 
@@ -168,7 +168,7 @@ S3 の ObjectCreated イベントを SQS に送り、`finalize` Lambda が SHA-2
 - `modules/storage`: S3、DynamoDB
 - `modules/api`: Lambda `api`、API Gateway HTTP API(Q2 は確定。スパイク S9)、IAM
 - `modules/workers`: Lambda `cleanup` / `finalize`、Scheduler、SQS
-- `modules/notify`: SNS、(AWS のみ)SES
+- `modules/notify`: SNS トピック、`mailer` Lambda と購読、送信権限。SES のアイデンティティは環境側で作る(`envs/local` は `terraform_data` で Floci に作成、`envs/aws` は `aws_sesv2_email_identity`)
 - `modules/web`: フロントの配信(AWS のみ。S3 + CloudFront)
 
 ## 6. 観測性

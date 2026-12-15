@@ -33,6 +33,16 @@ variable "finalize_zip" {
   default = "../../../../backend/build/finalize.zip"
 }
 
+variable "mailer_zip" {
+  type    = string
+  default = "../../../../backend/build/mailer.zip"
+}
+
+variable "mail_from" {
+  type    = string
+  default = "noreply@okuru.local"
+}
+
 variable "web_origin" {
   type        = string
   default     = "http://localhost:5173"
@@ -57,6 +67,7 @@ provider "aws" {
     sts          = var.endpoint
     sns          = var.endpoint
     sqs          = var.endpoint
+    sesv2        = var.endpoint
     scheduler    = var.endpoint
   }
 }
@@ -68,10 +79,31 @@ module "storage" {
   cors_allowed_origins = [var.web_origin]
 }
 
+# Floci は SES と同様に、送信元が検証済みかを確認する。ここでは AWS provider でアイデンティティを管理できない。
+# skip_requesting_account_id を指定すると ARN にアカウント ID が含まれず、Floci がタグ検索を拒否するため
+# である(docs/floci-spike.md)。envs/aws は代わりに aws_sesv2_email_identity を使う。
+resource "terraform_data" "mail_identity" {
+  triggers_replace = [var.mail_from, var.endpoint]
+
+  provisioner "local-exec" {
+    command = "aws sesv2 create-email-identity --email-identity ${var.mail_from} --endpoint-url ${var.endpoint} >/dev/null 2>&1 || true"
+
+    environment = {
+      AWS_ACCESS_KEY_ID     = "test"
+      AWS_SECRET_ACCESS_KEY = "test"
+      AWS_DEFAULT_REGION    = "us-east-1"
+    }
+  }
+}
+
 module "notify" {
   source = "../../modules/notify"
 
   name_prefix = "okuru-local"
+  mailer_zip  = var.mailer_zip
+  mail_from   = var.mail_from
+
+  depends_on = [terraform_data.mail_identity]
 }
 
 module "api" {
@@ -124,4 +156,8 @@ output "cleanup_function" {
 
 output "finalize_queue_url" {
   value = module.workers.finalize_queue_url
+}
+
+output "mailer_function" {
+  value = module.notify.mailer_function_name
 }

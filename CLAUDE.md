@@ -20,7 +20,7 @@
 - 開発の流れ: `docker compose up -d` → `scripts/build-lambda.sh` → `terraform -chdir=infra/terraform/envs/local apply` → `scripts/smoke.sh`(API の通し確認)、`scripts/dev.sh`(Vite 開発サーバー。`/api` を Floci に中継)
 - スパイク結果(2026-12-15): 必須 S1〜S9 は S4 以外が合格。S4(署名済み `Content-Length` の強制)は Floci が非対応で、`complete` の `HeadObject` 検証をフォールバックに採用。推奨 S10〜S16 もすべて合格。詳細は `docs/floci-spike.md`
 - 次の作業:
-  1. GitHub に push して CI が緑になることを確認し、`docs/roadmap.md` の CI 項目にチェックを付ける。その後 Phase 4(SES による通知メール、AWS 環境、公開)。現状の通知はログ出力と SNS 発行のみで、ローカルではメールが届かない
+  1. GitHub に push して CI が緑になることを確認し、`docs/roadmap.md` の CI 項目にチェックを付ける。その後 Phase 4 の残り(`envs/aws`、フロント配信、公開準備)。通知メール(SNS → `mailer` → SES)は実装済み
 - `scripts/spike/` は検証用の捨ててよいコード(Phase 1 の実装は `backend/`、`infra/`、`web/`)
 
 ## ドキュメント一覧
@@ -61,7 +61,7 @@
 |---|---|---|
 | Q1 | プロジェクト名 | 仮称 `okuru`。公開前に決める |
 | Q2 | API の公開方式 | **確定**: API Gateway HTTP API(Lambda proxy、payload 2.0)。Floci で動作を確認済み(S9)。フォールバックは不要 |
-| Q3 | 通知手段 | SNS トピックに発行し、本番では SES でメール送信。ローカルではログ出力で代替。SNS の publish と SQS への配信は Floci で確認済み(S11)。SES は未検証 |
+| Q3 | 通知手段 | SNS トピックに発行し、本番では SES でメール送信。api → SNS → `mailer` Lambda → SES。Floci でも同じ経路で動作確認済み(S11 と Phase 4 の追加検証)。`APP_NOTIFY_TOPIC_ARN` 未設定ならログ出力のみ |
 | Q4 | 最大ファイルサイズ | 既定 100 MB(設定で変更可能) |
 | Q5 | フロントの配信 | AWS では S3 + CloudFront。ローカルでは `vite preview` か nginx コンテナ |
 | Q6 | ライセンス | **確定**: MIT(著作権者 `guitarinchen`)。`LICENSE` を追加済み |

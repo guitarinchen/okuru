@@ -69,7 +69,7 @@ provider "aws" {
 | S8 | 必須 | Lambda(Go、`provided.al2023`)をデプロイして呼び出せる | `aws lambda invoke` が成功し、環境変数が渡り、DynamoDB と S3 にアクセスできる | コンテナイメージ形式に切り替え。最悪は素の HTTP サーバーとして動かす(Q2) | 合格。`provided.al2023`(x86_64)の zip で動作。環境変数、DynamoDB、S3 へのアクセスを確認。初回は ECR からイメージを pull するため遅い。Floci が `AWS_ENDPOINT_URL=http://localhost.floci.io:4566`、`FLOCI_HOSTNAME`、`FLOCI_ENDPOINT` を Lambda に注入する |
 | S9 | 必須 | HTTP の入口(API Gateway HTTP API)から Lambda を呼べる | `curl` で `/api/health` が 200 を返す | API Gateway REST API → Lambda Function URL → 素の HTTP サーバー、の順に切り替え | 合格(HTTP API v2、`ANY /{proxy+}`、payload 2.0)。呼び出し URL は `http://localhost:4566/restapis/{api_id}/$default/_user_request_/api/health`。`{id}.execute-api` 形式などは試していない(Q2 は API Gateway HTTP API で確定してよい) |
 | S10 | 推奨 | EventBridge Scheduler(`rate(5 minutes)`)で Lambda を起動できる | 一定間隔で `cleanup` が呼ばれる | EventBridge Rules(`events`)で代替。最悪はローカルで cron ループのコンテナ | 合格(ターゲットは SQS で検証、`scripts/spike/s10_s12.sh`)。`rate(1 minute)` のスケジュールが作成の約 1 秒後に発火し、`Input` の内容がキューに届いた(Floci のログに `Fired schedule`)。Lambda ターゲットは未検証(同じ仕組み)。`scheduler` 用の IAM ロールが必要 |
-| S11 | 推奨 | SNS への publish と、購読先の動作 | publish が成功する(ローカルではログ出力で代替してよい) | `notify` をインターフェースにして、ローカルは標準出力実装を使う | 合格。トピックの作成、SQS への購読、publish、購読先キューへの配信まで動作。SES は未検証(ローカルはログ出力の実装を使う方針は維持) |
+| S11 | 推奨 | SNS への publish と、購読先の動作 | publish が成功する(ローカルではログ出力で代替してよい) | `notify` をインターフェースにして、ローカルは標準出力実装を使う | 合格。トピックの作成、SQS への購読、publish、購読先キューへの配信まで動作。SES は Phase 4 で検証(下記「Phase 4 の追加検証」) |
 | S12 | 推奨 | S3 ObjectCreated → SQS → Lambda | アップロードで SQS にメッセージが届き、Lambda が起動する | Phase 3 の `finalize` を `complete` API 内の同期処理にする | S3 → SQS は合格。`ObjectCreated:Put` が届き、prefix フィルター(`files/`)も効く。通知設定の直後に `s3:TestEvent` が届く(実 AWS と同じ)ため、`finalize` は `Records` のないメッセージを無視すること。SQS → Lambda(event source mapping)は未検証 |
 | S13 | 推奨 | DynamoDB TTL | TTL 属性が設定でき、(即時でなくても)期限後に項目が消える | TTL に依存しない設計なので、そのまま進める | 設定は合格(`TimeToLiveStatus: ENABLED`)。期限切れ項目も削除された(書き込み直後は残存、約 30 分後の再確認でテーブルが存在する状態で項目なしを確認)。TTL の削除は即時ではない(実 AWS と同様) |
 | S14 | 推奨 | S3 Lifecycle ルール | ルールが作成できる(実際の削除を確認できなくてもよい) | ルールの定義は Terraform に残し、ローカルでは確認しない | 合格(ルールの作成と取得)。PUT の応答に `x-amz-expiration: ... rule-id="expire-files"` が付き、ルールがオブジェクトに適用されている。実削除は未確認 |
@@ -100,6 +100,13 @@ provider "aws" {
   - `aws_s3_bucket_lifecycle_configuration` の作成に約 55 秒かかる(`terraform apply` 時。機能には影響しない)
   - SQS の長いポーリング(`wait-time-seconds`)が待機しない
   - Issue は未作成
+
+### Phase 4 の追加検証
+
+- SES(API v2)は Floci で動く: `CreateEmailIdentity` と `SendEmail` が成功する。未検証の送信元は AWS と同じく `MessageRejected`(Email address is not verified)になる。
+- SNS → Lambda(`mailer`)の購読と、Lambda から Floci の SES への送信も動く(`scripts/smoke.sh` で確認)。
+- 制約: Floci で送信したメールを取り出す手段は確認していない。`mailer` のログ(`notification e-mail sent`)で成功を判断する。
+- 制約と回避: `skip_requesting_account_id = true` のとき、`aws_sesv2_email_identity` の ARN はアカウント ID が空になり、Floci がタグの取得を `ResourceArn is not the expected format` で拒否する。アカウント ID の取得を有効にすると、他のリソースの ID が変わって `apply` が壊れる。このため `envs/local` では `terraform_data` + `aws sesv2 create-email-identity` でアイデンティティを作る。モジュールには環境分岐を入れていない(D4)。
 
 ## 4. 判断基準
 
