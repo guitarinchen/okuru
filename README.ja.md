@@ -78,10 +78,17 @@ Floci は優れたエミュレータですが、AWS そのものではありま�
 ## テスト
 
 ```sh
-cd backend && go test -race ./...                       # ユニットテスト(domain、handler、workers)
-cd backend && go test -tags integration ./internal/store/...   # Floci に対する統合テスト(scripts/up.sh のあと)
-cd web && npm run check && npm run lint && npm run build
+make up                # ローカル環境を起動する(Docker のみ)
+make check             # lint、ユニットテスト、ビルド(スタックは不要)
+make test              # Go のユニットテスト(domain、handler、workers)
+make test-integration  # Floci に対する Go の統合テスト(make up のあと)
+make smoke             # API の通し確認(make up のあと。SKIP_CLEANUP=1 で期限切れの待ちを省略)
+make e2e-install       # 初回のみ: Playwright 用の Chromium を入れる
+make e2e               # ローカル環境に対するブラウザ E2E(Playwright。make up のあと)
+make help              # ターゲットの一覧
 ```
+
+ホストには Go、Node.js、Terraform が必要です(ローカル環境の起動だけなら Docker のみ)。各ターゲットは薄いラッパーなので、中の `go test` や `npm run` を直接実行しても構いません。
 
 CI([.github/workflows/ci.yaml](.github/workflows/ci.yaml))は、lint、ユニットテスト、`terraform validate` と `tflint` を実行し、Docker Compose で Floci を起動して統合テストとスモークテストを回します。
 
@@ -104,7 +111,7 @@ Route 53 のホストゾーンが必要です。SES は最初サンドボック�
 | cleanup、SHA-256 の finalize、メール通知 | 完了(ローカルでテスト済み) |
 | CI(GitHub Actions) | 作成済み。GitHub 上では未実行 |
 | `envs/aws`(CloudFront、ACM、SES ドメイン) | 作成して validate 済み。**実際の AWS アカウントには未適用** |
-| UI の改善、E2E テスト(Playwright)、英語 UI | 予定(Phase 4) |
+| UI(進捗表示、ドラッグ&ドロップ、レスポンシブ、日英切替)、ブラウザ E2E テスト | 完了(ローカルでテスト済み) |
 | E2E 暗号化、CLI、マルチパートアップロード | 後日(Phase 5) |
 
 ロードマップ: [docs/roadmap.md](docs/roadmap.md)

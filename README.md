@@ -78,10 +78,17 @@ Floci is a good emulator but not AWS. Findings are recorded in [docs/floci-spike
 ## Tests
 
 ```sh
-cd backend && go test -race ./...                       # unit tests (domain, handler, workers)
-cd backend && go test -tags integration ./internal/store/...   # against Floci, after scripts/up.sh
-cd web && npm run check && npm run lint && npm run build
+make up                # start the local stack (Docker only)
+make check             # lint + unit tests + build (no stack needed)
+make test              # Go unit tests (domain, handler, workers)
+make test-integration  # Go integration tests against Floci (after make up)
+make smoke             # API end to end (after make up; SKIP_CLEANUP=1 skips the expiry wait)
+make e2e-install       # first time only: install Chromium for Playwright
+make e2e               # browser E2E (Playwright) against the local stack (after make up)
+make help              # list all targets
 ```
+
+These need Go, Node.js and Terraform on the host (the local stack itself needs only Docker). Each target is a thin wrapper, so you can also run the underlying `go test` / `npm run` commands directly.
 
 CI ([.github/workflows/ci.yaml](.github/workflows/ci.yaml)) runs lint, unit tests, `terraform validate`/`tflint`, and starts Floci with Docker Compose to run the integration and smoke tests.
 
@@ -104,7 +111,7 @@ This needs a Route 53 hosted zone. SES starts in its sandbox (verified recipient
 | Cleanup, SHA-256 finalize, e-mail notification | Done, tested locally |
 | CI (GitHub Actions) | Written, not yet run on GitHub |
 | `envs/aws` (CloudFront, ACM, SES domain) | Written and validated, **not applied to a real AWS account** |
-| UI polish, E2E tests (Playwright), English UI | Planned (Phase 4) |
+| UI (progress, drag and drop, responsive, Japanese/English), browser E2E tests | Done, tested locally |
 | E2E encryption, CLI, multipart upload | Later (Phase 5) |
 
 Roadmap: [docs/roadmap.md](docs/roadmap.md).
