@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 
 	"okuru/backend/internal/domain"
+	okmail "okuru/backend/internal/mail"
 	"okuru/backend/internal/worker"
 )
 
@@ -112,5 +113,45 @@ func TestFinalize(t *testing.T) {
 	f = &fakeFinalizer{err: errors.New("boom")}
 	if err := worker.Finalize(f, quiet)(context.Background(), ev); err == nil {
 		t.Error("a failed finalize must fail the batch so SQS redelivers it")
+	}
+}
+
+type fakeSender struct {
+	sent []okmail.Message
+	err  error
+}
+
+func (f *fakeSender) Send(_ context.Context, m okmail.Message) error {
+	f.sent = append(f.sent, m)
+	return f.err
+}
+
+func snsEvent(bodies ...string) events.SNSEvent {
+	var ev events.SNSEvent
+	for _, b := range bodies {
+		ev.Records = append(ev.Records, events.SNSEventRecord{SNS: events.SNSEntity{Message: b}})
+	}
+	return ev
+}
+
+func TestMailer(t *testing.T) {
+	good := `{"type":"download","fileId":"f1","filename":"a.pdf","target":"me@example.com","downloadCount":1,"at":"2026-12-15T10:00:00Z"}`
+	s := &fakeSender{}
+	ev := snsEvent(
+		`garbage`,
+		`{"type":"other","target":"me@example.com"}`,
+		`{"type":"download","fileId":"f2","filename":"b","target":"Evil <evil@example.com>"}`,
+		good,
+	)
+	if err := worker.Mailer(s, quiet)(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sent) != 1 || s.sent[0].To != "me@example.com" {
+		t.Fatalf("sent = %+v, want exactly one mail to me@example.com", s.sent)
+	}
+
+	s = &fakeSender{err: errors.New("throttled")}
+	if err := worker.Mailer(s, quiet)(context.Background(), snsEvent(good)); err == nil {
+		t.Error("a send failure must be returned so that Lambda retries")
 	}
 }
