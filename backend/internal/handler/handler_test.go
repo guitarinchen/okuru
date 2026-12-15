@@ -34,6 +34,10 @@ type server struct {
 }
 
 func newServer(t *testing.T) *server {
+	return newServerWith(t, handler.Options{AllowedOrigins: []string{"http://localhost:5173"}})
+}
+
+func newServerWith(t *testing.T, opts handler.Options) *server {
 	t.Helper()
 	s := &server{objects: domaintest.NewObjects(), events: domaintest.NewEvents()}
 	cfg := domain.DefaultConfig()
@@ -43,7 +47,7 @@ func newServer(t *testing.T) *server {
 		Files: domaintest.NewFiles(), Objects: s.objects, Events: s.events, Hasher: domaintest.Hasher{},
 	})
 	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	s.h = handler.New(svc, log, handler.Options{AllowedOrigins: []string{"http://localhost:5173"}})
+	s.h = handler.New(svc, log, opts)
 	return s
 }
 
@@ -316,5 +320,36 @@ func TestHeadersAndCORS(t *testing.T) {
 	rec = s.do("GET", "/api/health", "", map[string]string{"Origin": "https://evil.example"})
 	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Errorf("unexpected CORS header for a disallowed origin")
+	}
+}
+
+// firstHash は、指定のヘッダーで 1 回ダウンロードし、履歴で最新の ipHash を返す。
+func firstHash(t *testing.T, s *server, headers map[string]string) string {
+	t.Helper()
+	id, token := s.upload(t, `{"filename":"a.bin","size":1}`)
+	s.do("POST", "/api/files/"+id+"/download", "", headers)
+	m := decode(t, s.do("GET", "/api/files/"+id+"/manage", "", bearer(token)))
+	return m["events"].([]any)[0].(map[string]any)["ipHash"].(string)
+}
+
+func TestClientIPHeader(t *testing.T) {
+	viewer := func(addr string) map[string]string { return map[string]string{"CloudFront-Viewer-Address": addr} }
+
+	// 未設定: ヘッダーは無視されるので、クライアントが自分のハッシュを選べない。
+	s := newServer(t)
+	if a, b := firstHash(t, s, viewer("203.0.113.9:1111")), firstHash(t, s, viewer("198.51.100.7:2222")); a != b {
+		t.Errorf("header was honoured without configuration: %s vs %s", a, b)
+	}
+
+	// 設定あり: 閲覧者のアドレス(ポートなし)がハッシュを決める。
+	s = newServerWith(t, handler.Options{ClientIPHeader: "CloudFront-Viewer-Address"})
+	same1 := firstHash(t, s, viewer("203.0.113.9:1111"))
+	same2 := firstHash(t, s, viewer("203.0.113.9:2222"))
+	other := firstHash(t, s, viewer("[2001:db8::1]:3333"))
+	if same1 != same2 {
+		t.Errorf("the port changed the hash: %s vs %s", same1, same2)
+	}
+	if same1 == other {
+		t.Error("different viewers produced the same hash")
 	}
 }

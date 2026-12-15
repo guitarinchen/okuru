@@ -53,7 +53,10 @@ func build(ctx context.Context, log *slog.Logger) (http.Handler, error) {
 			origins = append(origins, o)
 		}
 	}
-	return handler.New(svc, log, handler.Options{AllowedOrigins: origins}), nil
+	return handler.New(svc, log, handler.Options{
+		AllowedOrigins: origins,
+		ClientIPHeader: os.Getenv("APP_CLIENT_IP_HEADER"),
+	}), nil
 }
 
 func envStr(name, def string) string {

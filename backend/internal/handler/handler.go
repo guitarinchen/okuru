@@ -21,8 +21,13 @@ import (
 
 // Options は、HTTP 層の設定。
 type Options struct {
-	// AllowedOrigins lists the origins permitted by CORS (e.g. the Vite dev server).
+	// AllowedOrigins は、CORS で許可するオリジンの一覧(例: Vite 開発サーバー)。
 	AllowedOrigins []string
+	// ClientIPHeader は、信頼できるプロキシが閲覧者の "ip:port" を入れるヘッダー名。
+	// 例: CloudFront-Viewer-Address。空なら接続元アドレスだけを使う。
+	// すべてのリクエストがそのプロキシを通る場合以外は設定しないこと。通らないと
+	// ヘッダーをクライアントが操作できる(影響は履歴に残るハッシュ化 IP に限られる)。
+	ClientIPHeader string
 }
 
 type api struct {
@@ -48,10 +53,10 @@ func New(svc *domain.Service, log *slog.Logger, opts Options) http.Handler {
 	for _, o := range opts.AllowedOrigins {
 		origins[o] = true
 	}
-	return requestID(logging(log, securityHeaders(cors(origins, requestMeta(mux)))))
+	return requestID(logging(log, securityHeaders(cors(origins, requestMeta(opts.ClientIPHeader, mux)))))
 }
 
-// --- handlers ------------------------------------------------------------
+// --- ハンドラー ------------------------------------------------------------
 
 func (a *api) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -325,14 +330,21 @@ func logging(base *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
-// requestMeta passes the caller's IP and user agent to the domain (for hashed history only).
-// Only the connection's address is used; X-Forwarded-For is client-controlled and ignored.
-// Behind API Gateway the Lambda adapter sets RemoteAddr to the real source IP.
-func requestMeta(next http.Handler) http.Handler {
+// requestMeta は、呼び出し元の IP とユーザーエージェントを domain に渡す(ハッシュ化した履歴専用)。
+// X-Forwarded-For はクライアントが操作できるので無視する。既定では接続元アドレスだけを使う
+// (API Gateway 配下では Lambda アダプターが RemoteAddr に実際の送信元 IP を設定する)。
+// CloudFront 配下では、Options.ClientIPHeader が閲覧者のアドレスを運ぶヘッダーを指定する。
+func requestMeta(headerName string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		addr := r.RemoteAddr
+		if headerName != "" {
+			if v := r.Header.Get(headerName); v != "" {
+				addr = v
+			}
+		}
+		ip, _, err := net.SplitHostPort(addr)
 		if err != nil {
-			ip = r.RemoteAddr
+			ip = addr
 		}
 		ctx := domain.WithRequestMeta(r.Context(), domain.RequestMeta{IP: ip, UserAgent: r.UserAgent()})
 		next.ServeHTTP(w, r.WithContext(ctx))
