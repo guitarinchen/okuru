@@ -64,6 +64,8 @@ jobs:
       - run: mkdir -p backend/build && touch backend/build/{api,cleanup,finalize,mailer}.zip
       - run: terraform -chdir=infra/terraform/envs/local init -backend=false
       - run: terraform -chdir=infra/terraform/envs/local validate
+      - run: terraform -chdir=infra/terraform/envs/aws init -backend=false
+      - run: terraform -chdir=infra/terraform/envs/aws validate
       - uses: terraform-linters/setup-tflint@v4
       - run: tflint --recursive
         working-directory: infra/terraform

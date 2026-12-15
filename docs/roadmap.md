@@ -53,7 +53,7 @@
 
 - [ ] UI の改善(進捗表示、エラー表示、レスポンシブ、日本語と英語)
 - [ ] E2E テスト(Playwright)
-- [ ] `envs/aws` を整備して、本物の AWS にデプロイ(CloudFront、独自ドメイン、SES の設定)
+- [ ] `envs/aws` を整備して、本物の AWS にデプロイ(CloudFront、独自ドメイン、SES の設定)。`envs/aws` と `modules/web` は作成済みで `validate` まで確認。実 AWS での `apply` と、`docs/architecture.md` の「実 AWS で未検証の点」の確認が残り
 - [ ] 公開版を小さく運用する(Q7)。自分の仕事で使い、不具合や改善点を記録する
 - [ ] README を整える(英語と日本語、構成図、デモ GIF、クイックスタート、設計判断)
 - [ ] 運用で学んだことをまとめる(問題、原因、対処)

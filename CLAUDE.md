@@ -20,7 +20,7 @@
 - 開発の流れ: `docker compose up -d` → `scripts/build-lambda.sh` → `terraform -chdir=infra/terraform/envs/local apply` → `scripts/smoke.sh`(API の通し確認)、`scripts/dev.sh`(Vite 開発サーバー。`/api` を Floci に中継)
 - スパイク結果(2026-12-15): 必須 S1〜S9 は S4 以外が合格。S4(署名済み `Content-Length` の強制)は Floci が非対応で、`complete` の `HeadObject` 検証をフォールバックに採用。推奨 S10〜S16 もすべて合格。詳細は `docs/floci-spike.md`
 - 次の作業:
-  1. GitHub に push して CI が緑になることを確認し、`docs/roadmap.md` の CI 項目にチェックを付ける。その後 Phase 4 の残り(`envs/aws`、フロント配信、公開準備)。通知メール(SNS → `mailer` → SES)は実装済み
+  1. GitHub に push して CI が緑になることを確認し、`docs/roadmap.md` の CI 項目にチェックを付ける。その後 Phase 4 の残り。通知メール(SNS → `mailer` → SES)、`envs/aws`、`modules/web`、`scripts/deploy-web.sh` は作成済みで、`envs/aws` は `validate` まで確認(実 AWS への `apply` は未実施。未検証の点は `docs/architecture.md`)。残りは実 AWS へのデプロイ、UI 改善、E2E、README
 - `scripts/spike/` は検証用の捨ててよいコード(Phase 1 の実装は `backend/`、`infra/`、`web/`)
 
 ## ドキュメント一覧
