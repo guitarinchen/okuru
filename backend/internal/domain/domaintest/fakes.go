@@ -4,6 +4,8 @@ package domaintest
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"time"
 
@@ -126,10 +128,11 @@ func (s *Files) MarkDeleted(_ context.Context, id, reason string, now, _ int64) 
 type Objects struct {
 	mu      sync.Mutex
 	sizes   map[string]int64
+	data    map[string][]byte
 	deleted []string
 }
 
-func NewObjects() *Objects { return &Objects{sizes: map[string]int64{}} }
+func NewObjects() *Objects { return &Objects{sizes: map[string]int64{}, data: map[string][]byte{}} }
 
 var _ domain.ObjectStore = (*Objects)(nil)
 
@@ -247,3 +250,49 @@ var _ domain.PasswordHasher = Hasher{}
 
 func (Hasher) Hash(pw string) (string, error)      { return "hash:" + pw, nil }
 func (Hasher) Verify(enc, pw string) (bool, error) { return enc == "hash:"+pw, nil }
+
+func (s *Files) ListSweepable(_ context.Context, now int64, limit int) ([]*domain.File, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*domain.File
+	for _, f := range s.items {
+		if f.Status != domain.StatusDeleted && f.ExpiresAt <= now {
+			c := f
+			out = append(out, &c)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Files) SetSHA256(_ context.Context, id, sum string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.items[id]
+	if !ok || f.Status == domain.StatusDeleted {
+		return domain.ErrConditionFailed
+	}
+	f.SHA256 = sum
+	s.items[id] = f
+	return nil
+}
+
+// PutData は実際のバイト列を保存し、SHA256 がハッシュ化する対象を持てるようにする。
+func (o *Objects) PutData(key string, b []byte) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sizes[key] = int64(len(b))
+	o.data[key] = b
+}
+
+func (o *Objects) SHA256(_ context.Context, key string) (string, bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, ok := o.sizes[key]; !ok {
+		return "", false, nil
+	}
+	sum := sha256.Sum256(o.data[key])
+	return hex.EncodeToString(sum[:]), true, nil
+}

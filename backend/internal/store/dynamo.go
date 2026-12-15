@@ -24,6 +24,7 @@ type record struct {
 	Filename           string `dynamodbav:"filename"`
 	ContentType        string `dynamodbav:"content_type"`
 	Size               int64  `dynamodbav:"size"`
+	SHA256             string `dynamodbav:"sha256,omitempty"`
 	Encrypted          bool   `dynamodbav:"encrypted"`
 	RequestedExpiresIn int64  `dynamodbav:"requested_expires_in"`
 	ExpiresAt          int64  `dynamodbav:"expires_at"`
@@ -57,7 +58,7 @@ func toRecord(f *domain.File) record {
 func (r record) toFile() *domain.File {
 	return &domain.File{
 		FileID: r.FileID, Status: domain.Status(r.Status), S3Key: r.S3Key, Filename: r.Filename,
-		ContentType: r.ContentType, Size: r.Size, Encrypted: r.Encrypted,
+		ContentType: r.ContentType, Size: r.Size, SHA256: r.SHA256, Encrypted: r.Encrypted,
 		RequestedExpiresIn: r.RequestedExpiresIn, ExpiresAt: r.ExpiresAt,
 		MaxDownloads: r.MaxDownloads, DownloadCount: r.DownloadCount,
 		PasswordHash: r.PasswordHash, FailedAttempts: r.FailedAttempts, LockedUntil: r.LockedUntil,
@@ -260,6 +261,57 @@ func (s *Files) MarkDeleted(ctx context.Context, id, reason string, now, ttl int
 			":reason":  str(reason),
 			":ttl":     num(ttl),
 		},
+	})
+	if isConditionFailed(err) {
+		return domain.ErrConditionFailed
+	}
+	return err
+}
+
+// ListSweepable は AP6 を実装する。スパースな GSI1 から、期限を過ぎたファイルを読む。
+// インデックスは結果整合なので古い結果が返ることがあり、MarkDeleted がそれを防ぐ。
+func (s *Files) ListSweepable(ctx context.Context, now int64, limit int) ([]*domain.File, error) {
+	var out []*domain.File
+	var start map[string]types.AttributeValue
+	for len(out) < limit {
+		res, err := s.client.Query(ctx, &dynamodb.QueryInput{
+			TableName:              aws.String(s.table),
+			IndexName:              aws.String("gsi1"),
+			KeyConditionExpression: aws.String("gsi1pk = :p AND gsi1sk <= :now"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":p":   str(sweepPartition),
+				":now": num(now),
+			},
+			Limit:             aws.Int32(int32(limit - len(out))),
+			ExclusiveStartKey: start,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range res.Items {
+			var r record
+			if err := attributevalue.UnmarshalMap(item, &r); err != nil {
+				return nil, err
+			}
+			out = append(out, r.toFile())
+		}
+		if res.LastEvaluatedKey == nil {
+			break
+		}
+		start = res.LastEvaluatedKey
+	}
+	return out, nil
+}
+
+// SetSHA256 は、ファイルが削除済みでなければ内容のハッシュを記録する。
+func (s *Files) SetSHA256(ctx context.Context, id, sum string) error {
+	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 aws.String(s.table),
+		Key:                       key(id),
+		UpdateExpression:          aws.String("SET sha256 = :sum"),
+		ConditionExpression:       aws.String("attribute_exists(file_id) AND #status <> :deleted"),
+		ExpressionAttributeNames:  map[string]string{"#status": "status"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":sum": str(sum), ":deleted": str(string(domain.StatusDeleted))},
 	})
 	if isConditionFailed(err) {
 		return domain.ErrConditionFailed

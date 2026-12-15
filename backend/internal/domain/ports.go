@@ -11,12 +11,15 @@ import (
 type ObjectStore interface {
 	PresignPut(ctx context.Context, key string, size int64, ttl time.Duration) (string, error)
 	PresignGet(ctx context.Context, key, filename string, ttl time.Duration) (string, error)
-	// Size returns the object size; found is false if the object does not exist.
+	// Size はオブジェクトのサイズを返す。オブジェクトが存在しなければ found は false。
 	Size(ctx context.Context, key string) (size int64, found bool, err error)
 	Delete(ctx context.Context, key string) error
+	// SHA256 はオブジェクトをストリームで読み、16 進数のダイジェストを返す。
+	// 存在しなければ found は false。
+	SHA256(ctx context.Context, key string) (sum string, found bool, err error)
 }
 
-// PasswordHasher hashes and verifies passwords (argon2id in production).
+// PasswordHasher は、パスワードのハッシュ化と検証を行う(本番では argon2id)。
 type PasswordHasher interface {
 	Hash(password string) (string, error)
 	// Verify は、パスワードが誤っていれば false を返す(エラーは返さない)。

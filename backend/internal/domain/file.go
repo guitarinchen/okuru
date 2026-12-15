@@ -27,6 +27,7 @@ type File struct {
 	Filename           string
 	ContentType        string
 	Size               int64
+	SHA256             string // 16 進数。finalize が非同期に記録する
 	Encrypted          bool
 	RequestedExpiresIn int64
 	ExpiresAt          int64
@@ -78,7 +79,12 @@ type FileStore interface {
 	RecordPasswordFailure(ctx context.Context, id string, now, maxAttempts, lockSeconds int64) (attempts, lockedUntil int64, err error)
 	// ResetPasswordFailures は、パスワードが正しかった後に failed_attempts と locked_until を消去する。
 	ResetPasswordFailures(ctx context.Context, id string) error
-	// MarkDeleted sets status=deleted, removes it from the sweep index and sets a TTL.
-	// It returns ErrConditionFailed if the file is already deleted.
+	// MarkDeleted は status=deleted にし、sweep 用インデックスから外して TTL を設定する。
+	// ファイルが既に削除済みなら ErrConditionFailed を返す。
 	MarkDeleted(ctx context.Context, id, reason string, now, ttl int64) error
+	// ListSweepable は、削除済みでなく expires_at <= now のファイルを最大 limit 件返す(AP6)。
+	// 結果は古い可能性があり、MarkDeleted が最終的な防御になる。
+	ListSweepable(ctx context.Context, now int64, limit int) ([]*File, error)
+	// SetSHA256 は、active または pending のファイルの内容ハッシュを記録する(Phase 3)。
+	SetSHA256(ctx context.Context, id, sum string) error
 }
