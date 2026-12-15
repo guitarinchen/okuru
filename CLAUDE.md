@@ -15,13 +15,13 @@
 
 ## 現在の状況
 
-- フェーズ: 1(最短経路)は完了(`scripts/smoke.sh` 全項目合格、ブラウザでアップロード → ダウンロードを確認済み)。残りは `LICENSE`(著作権者名が必要)。次は Phase 2
+- フェーズ: 1・2 は完了(`scripts/smoke.sh` 全項目合格、ブラウザでパスワード、ロック、管理画面、削除を確認済み)。残りは `LICENSE`(著作権者名が必要)。次は Phase 3
 - ローカルでは、ダウンロード時に Firefox のコンソールへ「insecure connection」の警告が出る(Floci の URL が http のため。実 AWS では出ない。無視してよい)
 - 開発の流れ: `docker compose up -d` → `scripts/build-lambda.sh` → `terraform -chdir=infra/terraform/envs/local apply` → `scripts/smoke.sh`(API の通し確認)、`scripts/dev.sh`(Vite 開発サーバー。`/api` を Floci に中継)
 - スパイク結果(2026-12-15): 必須 S1〜S9 は S4 以外が合格。S4(署名済み `Content-Length` の強制)は Floci が非対応で、`complete` の `HeadObject` 検証をフォールバックに採用。推奨 S10〜S16 もすべて合格。詳細は `docs/floci-spike.md`
 - 次の作業:
   1. `LICENSE`(MIT 想定)を追加する
-  2. Phase 2(`docs/roadmap.md`): パスワード、管理画面、削除、通知、ロック
+  2. Phase 3(`docs/roadmap.md`): cleanup Lambda、S3 Lifecycle、finalize、CI。通知メール(SES)は Phase 4。現状の通知はログ出力と SNS 発行のみで、ローカルではメールが届かない
 - `scripts/spike/` は検証用の捨ててよいコード(Phase 1 の実装は `backend/`、`infra/`、`web/`)
 
 ## ドキュメント一覧
