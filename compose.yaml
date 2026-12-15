@@ -1,0 +1,58 @@
+# ローカル AWS エミュレータ(Floci)の最小構成。
+# 詳細は docs/floci-spike.md を参照。
+services:
+  floci:
+    image: floci/floci:latest
+    ports:
+      - "4566:4566"
+    volumes:
+      # 状態を永続化する。名前付きボリュームなので、ホストに root 所有のファイルが残らない。
+      # 初期化するには `docker compose down -v`
+      - floci-data:/app/data
+      # Web コンソールと Lambda の起動に使う(ローカル開発専用)
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # 既定は memory(再起動で消える)。floci-data ボリュームに永続化する
+      - FLOCI_STORAGE_MODE=persistent
+    # コンテナ間でエンドポイント URL を解決する場合は、サービス名を指定する:
+    #   - FLOCI_HOSTNAME=floci
+
+  # Lambda のビルドと terraform apply を、ホストにツールを入れずに実行する(一度だけ動いて終了する)。
+  # 作業ツリーは読み取り専用でマウントし、成果物と Terraform の状態は setup-data ボリュームに置く。
+  setup:
+    build: ./docker/setup
+    depends_on:
+      - floci
+    restart: "no"
+    working_dir: /work
+    command: ["bash", "/work/scripts/setup-local.sh"]
+    environment:
+      - FLOCI_ENDPOINT=http://floci:4566
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_DEFAULT_REGION=us-east-1
+      - GOFLAGS=-buildvcs=false
+    volumes:
+      - .:/work:ro
+      - setup-data:/data
+      - shared:/shared
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
+
+  # SPA の配信と、/api の API Gateway への転送。http://localhost:5173 で開く。
+  web:
+    build: ./web
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - "5173:5173"
+    volumes:
+      - shared:/shared:ro
+
+volumes:
+  floci-data:
+  setup-data:
+  shared:
+  gomod:
+  gocache:
