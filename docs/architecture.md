@@ -161,7 +161,9 @@ S3 の ObjectCreated イベントを SQS に送り、`finalize` Lambda が SHA-2
 | `APP_MAX_EXPIRES_SECONDS` | 最長の有効期限 | 604800 |
 | `APP_PRESIGN_PUT_TTL` | アップロード URL の有効秒数 | 900 |
 | `APP_PRESIGN_GET_TTL` | ダウンロード URL の有効秒数 | 60 |
-| `APP_IP_HASH_SALT` | IP ハッシュ用のソルト(秘密) | ローカルは固定値、AWS では SSM パラメータ |
+| `APP_IP_HASH_SALT` | IP ハッシュ用のソルト(秘密) | ローカルは固定値、AWS では `random_password` で生成(tfstate に入る。state を共有する場合は暗号化したバックエンドを使う) |
+| `APP_CLIENT_IP_HEADER` | 信頼できるプロキシが付ける、閲覧者の `ip:port` のヘッダー名。AWS では `CloudFront-Viewer-Address` | 未設定(接続元アドレスを使う) |
+| `APP_MAIL_FROM` | `mailer` の送信元アドレス(`mailer` Lambda のみ) | |
 
 ### Terraform の分割(目安)
 
@@ -169,7 +171,24 @@ S3 の ObjectCreated イベントを SQS に送り、`finalize` Lambda が SHA-2
 - `modules/api`: Lambda `api`、API Gateway HTTP API(Q2 は確定。スパイク S9)、IAM
 - `modules/workers`: Lambda `cleanup` / `finalize`、Scheduler、SQS
 - `modules/notify`: SNS トピック、`mailer` Lambda と購読、送信権限。SES のアイデンティティは環境側で作る(`envs/local` は `terraform_data` で Floci に作成、`envs/aws` は `aws_sesv2_email_identity`)
-- `modules/web`: フロントの配信(AWS のみ。S3 + CloudFront)
+- `modules/web`: フロントの配信(S3 + OAC + CloudFront)。`/api/*` は API Gateway に転送し、SPA と API を 1 つのドメインで配信する(フロントは相対パスのまま)。パスが静的ファイルでなければ `index.html` を返す CloudFront Function を、web 側の動作だけに付ける(管理リンクは `/m/{id}.{secret}` でドットを含む)
+- `envs/aws`: 上記モジュールに加え、ACM(us-east-1)、Route 53、SES のドメイン識別子(DKIM)を作る。`terraform apply` のあと `scripts/deploy-web.sh`(`make aws-web`)で SPA を配信する
+
+### AWS へのデプロイ手順
+
+1. `make aws-plan DOMAIN_NAME=... HOSTED_ZONE_ID=...`(Lambda をビルドして `plan`。`architecture` は `ARCH` で合わせる)
+2. `make aws-apply DOMAIN_NAME=... HOSTED_ZONE_ID=...`(確認あり。証明書の検証と CloudFront の作成に十数分かかる)
+3. `make aws-web`(`scripts/deploy-web.sh`。SPA の公開)
+
+2 と 3 は `make deploy` でまとめて実行できる。削除は `make aws-destroy CONFIRM=yes`
+4. SES はサンドボックスで始まる。検証済みの宛先にしか送れないので、通知を任意の宛先に送るには本番アクセスを申請する
+
+### 実 AWS で未検証の点(初回のデプロイで確認し、結果をここに記録する)
+
+- CloudFront の起点リクエストポリシーが `Authorization` と `CloudFront-Viewer-Address` を API Gateway に渡すこと(渡らない場合は管理 API が `401`、履歴の IP ハッシュが CloudFront のアドレスになる)
+- presigned PUT で署名済み `Content-Length` が強制されること(S4。Floci では強制されない)
+- SES ドメイン識別子の検証と DKIM、サンドボックスの解除
+- argon2id のメモリ(Lambda 512 MB)と実行時間
 
 ## 6. 観測性
 
