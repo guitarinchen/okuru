@@ -2,8 +2,9 @@
   import Upload from './pages/Upload.svelte';
   import Download from './pages/Download.svelte';
   import Manage from './pages/Manage.svelte';
+  import { t, toggleLocale } from './lib/i18n.svelte';
 
-  // Minimal path-based routing: /, /s/{id}, /m/{manageToken}
+  // パスに基づく最小限のルーティング: /、/s/{id}、/m/{manageToken}
   const path = window.location.pathname;
   const share = /^\/s\/([^/]+)$/.exec(path);
   const manage = /^\/m\/([^/]+)$/.exec(path);
@@ -11,7 +12,8 @@
 
 <header>
   <a href="/" class="brand">okuru</a>
-  <span class="tagline">期限・回数つきのファイル受け渡し</span>
+  <span class="tagline">{t('app.tagline')}</span>
+  <button type="button" class="lang" onclick={toggleLocale}>{t('app.lang')}</button>
 </header>
 
 <main>

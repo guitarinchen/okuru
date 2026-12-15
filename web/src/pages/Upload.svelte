@@ -1,23 +1,20 @@
 <script lang="ts">
-  import {
-    completeUpload,
-    createUpload,
-    formatBytes,
-    messageFor,
-    putToS3,
-    type CreateUploadResponse,
-  } from '../lib/api';
+  import { ApiError, completeUpload, createUpload, formatBytes, putToS3, type CreateUploadResponse } from '../lib/api';
+  import { copyText } from '../lib/clipboard';
+  import { errorMessage, t, type Key } from '../lib/i18n.svelte';
 
-  const expiryOptions = [
-    { label: '1 時間', seconds: 3600 },
-    { label: '6 時間', seconds: 6 * 3600 },
-    { label: '24 時間', seconds: 24 * 3600 },
-    { label: '3 日', seconds: 3 * 24 * 3600 },
-    { label: '7 日', seconds: 7 * 24 * 3600 },
+  const expiryOptions: { key: Key; seconds: number }[] = [
+    { key: 'upload.expiresIn.1h', seconds: 3600 },
+    { key: 'upload.expiresIn.6h', seconds: 6 * 3600 },
+    { key: 'upload.expiresIn.24h', seconds: 24 * 3600 },
+    { key: 'upload.expiresIn.3d', seconds: 3 * 24 * 3600 },
+    { key: 'upload.expiresIn.7d', seconds: 7 * 24 * 3600 },
   ];
-  const MAX_BYTES = 100 * 1024 * 1024; // server enforces the real limit; this is for early feedback
+  const MAX_BYTES = 100 * 1024 * 1024; // 実際の上限はサーバーが強制する。これは早期のフィードバック用
 
   let file = $state<File | null>(null);
+  let fileInput = $state<HTMLInputElement>();
+  let dragging = $state(false);
   let expiresIn = $state(24 * 3600);
   let limitDownloads = $state(false);
   let maxDownloads = $state(1);
@@ -26,24 +23,49 @@
 
   type Phase = 'idle' | 'uploading' | 'finishing' | 'done';
   let phase = $state<Phase>('idle');
-  let progress = $state(0);
+  let loaded = $state(0);
+  let speed = $state(0); // 1 秒あたりのバイト数。アップロード開始からの平均
   let error = $state('');
   let result = $state<CreateUploadResponse | null>(null);
   let copied = $state('');
+  let copyError = $state(false);
+  let controller: AbortController | null = null;
 
   const tooLarge = $derived(file !== null && file.size > MAX_BYTES);
+  const passwordShort = $derived(password.length > 0 && password.length < 8);
   const busy = $derived(phase === 'uploading' || phase === 'finishing');
+  const ratio = $derived(file && file.size > 0 ? loaded / file.size : 0);
+
+  function pick(f: File | null) {
+    file = f;
+    error = '';
+  }
 
   function onFileChange(e: Event) {
-    file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null;
-    error = '';
+    pick((e.currentTarget as HTMLInputElement).files?.[0] ?? null);
+  }
+
+  function onDrop(e: DragEvent) {
+    e.preventDefault();
+    dragging = false;
+    if (busy) return;
+    const f = e.dataTransfer?.files?.[0];
+    if (!f || !fileInput) return;
+    // 実際の <input> と同期させ、フォーム検証とキーボード利用者が同じファイルを見られるようにする。
+    const dt = new DataTransfer();
+    dt.items.add(f);
+    fileInput.files = dt.files;
+    pick(f);
   }
 
   async function submit(e: Event) {
     e.preventDefault();
-    if (!file || tooLarge) return;
+    if (!file || tooLarge || passwordShort) return;
     error = '';
-    progress = 0;
+    loaded = 0;
+    speed = 0;
+    controller = new AbortController();
+    const startedAt = Date.now();
     try {
       phase = 'uploading';
       const created = await createUpload({
@@ -55,19 +77,31 @@
         password: password || undefined,
         notifyTarget: notifyTarget.trim() || undefined,
       });
-      await putToS3(created.upload, file, (r) => (progress = r));
+      await putToS3(
+        created.upload,
+        file,
+        (l) => {
+          loaded = l;
+          const seconds = (Date.now() - startedAt) / 1000;
+          if (seconds > 0.5) speed = l / seconds;
+        },
+        controller.signal,
+      );
       phase = 'finishing';
       await completeUpload(created.id, created.manageToken);
       result = created;
       phase = 'done';
     } catch (err) {
-      error = messageFor(err);
+      error = err instanceof ApiError && err.code === 'aborted' ? t('upload.cancelled') : errorMessage(err);
       phase = 'idle';
+    } finally {
+      controller = null;
     }
   }
 
   async function copy(label: string, text: string) {
-    await navigator.clipboard.writeText(text);
+    copyError = !(await copyText(text));
+    if (copyError) return;
     copied = label;
     setTimeout(() => (copied = ''), 1500);
   }
@@ -78,81 +112,105 @@
     notifyTarget = '';
     result = null;
     phase = 'idle';
-    progress = 0;
+    loaded = 0;
+    copyError = false;
   }
 </script>
 
 {#if phase === 'done' && result}
   <section class="card">
-    <h1>アップロードしました</h1>
+    <h1>{t('upload.doneTitle')}</h1>
 
-    <label for="share">共有リンク(受信者に送る)</label>
+    <label for="share">{t('upload.shareLink')}</label>
     <div class="row">
       <input id="share" readonly value={result.shareUrl} onfocus={(e) => e.currentTarget.select()} />
       <button type="button" onclick={() => copy('share', result!.shareUrl)}
-        >{copied === 'share' ? 'コピーしました' : 'コピー'}</button
+        >{copied === 'share' ? t('common.copied') : t('common.copy')}</button
       >
     </div>
 
-    <label for="manage">管理リンク(自分だけが保管する)</label>
+    <label for="manage">{t('upload.manageLink')}</label>
     <div class="row">
       <input id="manage" readonly value={result.manageUrl} onfocus={(e) => e.currentTarget.select()} />
       <button type="button" onclick={() => copy('manage', result!.manageUrl)}
-        >{copied === 'manage' ? 'コピーしました' : 'コピー'}</button
+        >{copied === 'manage' ? t('common.copied') : t('common.copy')}</button
       >
     </div>
-    <p class="warn">管理リンクはこの画面でしか表示されません。必要なら今保存してください。</p>
+    {#if copyError}
+      <p class="error" role="alert">{t('common.copyFailed')}</p>
+    {/if}
+    <p class="warn">{t('upload.manageWarn')}</p>
 
-    <a href={new URL(result.manageUrl).pathname}>管理画面を開く</a>
-    <button type="button" class="secondary" onclick={reset}>別のファイルを送る</button>
+    <a href={new URL(result.manageUrl).pathname}>{t('upload.openManage')}</a>
+    <button type="button" class="secondary" onclick={reset}>{t('upload.another')}</button>
   </section>
 {:else}
   <form class="card" onsubmit={submit}>
-    <h1>ファイルを送る</h1>
+    <h1>{t('upload.title')}</h1>
 
-    <label for="file">ファイル(最大 100 MB)</label>
-    <input id="file" type="file" onchange={onFileChange} disabled={busy} required />
-    {#if file}
-      <p class="hint">{file.name} — {formatBytes(file.size)}</p>
-    {/if}
+    <label for="file">{t('upload.file', { max: formatBytes(MAX_BYTES) })}</label>
+    <div
+      class="drop"
+      class:active={dragging}
+      class:filled={file !== null}
+      role="presentation"
+      ondragover={(e) => {
+        e.preventDefault();
+        if (!busy) dragging = true;
+      }}
+      ondragleave={() => (dragging = false)}
+      ondrop={onDrop}
+    >
+      <input id="file" type="file" bind:this={fileInput} onchange={onFileChange} disabled={busy} required />
+      {#if file}
+        <p class="filename">{file.name}</p>
+        <p class="hint">{formatBytes(file.size)}</p>
+      {:else}
+        <p class="hint">{t('upload.dropHint')}</p>
+      {/if}
+    </div>
     {#if tooLarge}
-      <p class="error">ファイルサイズが上限(100 MB)を超えています。</p>
+      <p class="error" role="alert">{t('upload.tooLarge', { max: formatBytes(MAX_BYTES) })}</p>
     {/if}
 
-    <label for="expires">有効期限</label>
+    <label for="expires">{t('upload.expires')}</label>
     <select id="expires" bind:value={expiresIn} disabled={busy}>
       {#each expiryOptions as o (o.seconds)}
-        <option value={o.seconds}>{o.label}</option>
+        <option value={o.seconds}>{t(o.key)}</option>
       {/each}
     </select>
 
     <label class="check">
       <input type="checkbox" bind:checked={limitDownloads} disabled={busy} />
-      ダウンロード回数を制限する
+      {t('upload.limit')}
     </label>
     {#if limitDownloads}
       <input
         type="number"
+        inputmode="numeric"
         min="1"
         max="100"
         bind:value={maxDownloads}
         disabled={busy}
-        aria-label="最大ダウンロード回数"
+        aria-label={t('upload.maxDownloads')}
       />
     {/if}
 
-    <label for="password">パスワード(任意、8〜128 文字)</label>
+    <label for="password">{t('upload.password')}</label>
     <input
       id="password"
       type="password"
       autocomplete="new-password"
-      minlength="8"
       maxlength="128"
+      aria-invalid={passwordShort}
       bind:value={password}
       disabled={busy}
     />
+    {#if passwordShort}
+      <p class="error" role="alert">{t('upload.passwordShort')}</p>
+    {/if}
 
-    <label for="notify">ダウンロード通知の宛先(任意)</label>
+    <label for="notify">{t('upload.notify')}</label>
     <input
       id="notify"
       type="email"
@@ -163,13 +221,34 @@
     />
 
     {#if busy}
-      <progress max="1" value={phase === 'finishing' ? 1 : progress}></progress>
-      <p class="hint">{phase === 'finishing' ? '仕上げています…' : `アップロード中… ${Math.round(progress * 100)}%`}</p>
+      <progress
+        max="1"
+        value={phase === 'finishing' ? 1 : ratio}
+        aria-label={t('upload.uploading', { percent: Math.round(ratio * 100) })}
+      ></progress>
+      <p class="hint" aria-live="polite">
+        {#if phase === 'finishing'}
+          {t('upload.finishing')}
+        {:else}
+          {t('upload.uploading', { percent: Math.round(ratio * 100) })}
+          {#if file && speed > 0}
+            <br />{t('upload.uploadingDetail', {
+              loaded: formatBytes(loaded),
+              total: formatBytes(file.size),
+              speed: formatBytes(speed),
+            })}
+          {/if}
+        {/if}
+      </p>
     {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>
     {/if}
 
-    <button type="submit" disabled={!file || tooLarge || busy}>アップロード</button>
+    {#if phase === 'uploading'}
+      <button type="button" class="secondary" onclick={() => controller?.abort()}>{t('upload.cancel')}</button>
+    {:else}
+      <button type="submit" disabled={!file || tooLarge || passwordShort || busy}>{t('upload.submit')}</button>
+    {/if}
   </form>
 {/if}

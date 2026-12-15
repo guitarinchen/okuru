@@ -84,7 +84,7 @@ async function request<T>(method: string, path: string, init?: { body?: unknown;
       body: init?.body === undefined ? undefined : JSON.stringify(init.body),
     });
   } catch {
-    throw new ApiError(0, 'network', 'サーバーに接続できませんでした');
+    throw new ApiError(0, 'network', 'network error');
   }
 
   if (!res.ok) {
@@ -128,14 +128,16 @@ export const revokeFile = (id: string, manageToken: string) =>
   request<void>('DELETE', `/api/files/${encodeURIComponent(id)}`, { token: manageToken });
 
 /**
- * PUT the file straight to S3 with a presigned URL, reporting progress.
- * XMLHttpRequest is used because fetch cannot report upload progress.
- * Content-Length is signed by the server and set by the browser; do not set it here.
+ * presigned URL を使ってファイルを S3 に直接 PUT し、進捗を通知する。
+ * fetch ではアップロード進捗を取れないため XMLHttpRequest を使う。
+ * Content-Length はサーバーが署名し、ブラウザが設定する。ここでは設定しない。
+ * signal を abort すると、ApiError の code "aborted" で reject する。
  */
 export function putToS3(
   upload: CreateUploadResponse['upload'],
   file: File,
-  onProgress: (ratio: number) => void,
+  onProgress: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -144,13 +146,18 @@ export function putToS3(
       if (k.toLowerCase() !== 'content-length') xhr.setRequestHeader(k, v);
     }
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) onProgress(e.loaded / e.total);
+      if (e.lengthComputable) onProgress(e.loaded, e.total);
     };
     xhr.onload = () =>
       xhr.status >= 200 && xhr.status < 300
         ? resolve()
-        : reject(new ApiError(xhr.status, 'upload_failed', `アップロードに失敗しました (HTTP ${xhr.status})`));
-    xhr.onerror = () => reject(new ApiError(0, 'network', 'ストレージに接続できませんでした'));
+        : reject(new ApiError(xhr.status, 'upload_failed', `upload failed (HTTP ${xhr.status})`));
+    xhr.onerror = () => reject(new ApiError(0, 'storage_network', 'storage unreachable'));
+    xhr.onabort = () => reject(new ApiError(0, 'aborted', 'aborted'));
+    if (signal) {
+      if (signal.aborted) return reject(new ApiError(0, 'aborted', 'aborted'));
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
     xhr.send(file);
   });
 }
@@ -164,34 +171,4 @@ export function formatBytes(n: number): string {
     i++;
   }
   return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
-}
-
-export function formatDateTime(iso: string): string {
-  return new Date(iso).toLocaleString('ja-JP');
-}
-
-export function messageFor(err: unknown): string {
-  if (err instanceof ApiError) {
-    switch (err.code) {
-      case 'not_found':
-        return 'このファイルは存在しません。リンクを確認してください。';
-      case 'expired':
-        return 'このファイルは有効期限が切れています。';
-      case 'exhausted':
-        return 'このファイルはダウンロード回数の上限に達しました。';
-      case 'payload_too_large':
-        return 'ファイルサイズが上限を超えています。';
-      case 'invalid_password':
-        return 'パスワードが違います。';
-      case 'locked': {
-        const minutes = Math.max(1, Math.ceil((err.retryAfter ?? 0) / 60));
-        return `パスワードの失敗が続いたため、ロックされています。約 ${minutes} 分後にもう一度お試しください。`;
-      }
-      case 'unauthorized':
-        return '管理リンクが正しくありません。';
-      default:
-        return err.message;
-    }
-  }
-  return '予期しないエラーが発生しました。';
 }

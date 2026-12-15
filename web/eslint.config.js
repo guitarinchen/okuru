@@ -10,8 +10,8 @@ export default tseslint.config(
   ...tseslint.configs.recommended,
   ...svelte.configs['flat/recommended'],
   {
-    // TypeScript inside <script lang="ts">
-    files: ['**/*.svelte'],
+    // <script lang="ts"> 内の TypeScript
+    files: ['**/*.svelte', '**/*.svelte.ts'],
     languageOptions: { parserOptions: { parser: tseslint.parser } },
   },
 );
