@@ -148,6 +148,7 @@
   "maxDownloads": 3,
   "downloadCount": 1,
   "requiresPassword": true,
+  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "events": [
     { "type": "download_issued", "at": "2026-12-15T10:11:12Z", "ipHash": "a1b2c3d4e5f60718", "userAgent": "Mozilla/5.0 ..." }
   ]
@@ -157,6 +158,7 @@
 - `events` は新しい順で、最大 100 件。`ipHash` はソルト付き SHA-256 の先頭 16 文字(生の IP は保存しない)。`userAgent` は先頭 200 文字まで。どちらも記録がなければ省略する。
 - `status` は保存されている状態(`pending` / `active` / `deleted`)。期限切れや回数超過は、`expiresAt`、`downloadCount`、`maxDownloads` から判断する。削除後も、墓標が残る間(1 日)は `deleted` として参照できる。
 - `maxDownloads` は無制限のとき省略する。
+- `sha256` はアップロード後に非同期で記録する(`finalize`)ため、直後は省略される。`deletedReason` は削除済みのときだけ付き、`revoked` / `expired` / `exhausted` / `abandoned` のいずれか。
 
 ### DELETE `/api/files/{id}`
 

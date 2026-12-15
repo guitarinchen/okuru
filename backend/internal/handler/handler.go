@@ -187,6 +187,12 @@ func (a *api) manage(w http.ResponseWriter, r *http.Request) {
 	if out.MaxDownloads != nil {
 		body["maxDownloads"] = *out.MaxDownloads
 	}
+	if out.SHA256 != "" {
+		body["sha256"] = out.SHA256
+	}
+	if out.DeletedReason != "" {
+		body["deletedReason"] = out.DeletedReason
+	}
 	writeJSON(w, http.StatusOK, body)
 }
 

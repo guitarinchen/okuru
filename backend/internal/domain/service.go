@@ -404,6 +404,8 @@ type ManageOutput struct {
 	MaxDownloads     *int64
 	DownloadCount    int64
 	RequiresPassword bool
+	SHA256           string // finalize が実行されるまで空
+	DeletedReason    string
 	Events           []Event
 }
 
@@ -420,7 +422,7 @@ func (s *Service) GetManage(ctx context.Context, id, manageToken string) (*Manag
 	return &ManageOutput{
 		ID: f.FileID, Status: f.Status, Filename: f.Filename, Size: f.Size, ExpiresAt: f.ExpiresAt,
 		MaxDownloads: f.MaxDownloads, DownloadCount: f.DownloadCount, RequiresPassword: f.RequiresPassword(),
-		Events: events,
+		SHA256: f.SHA256, DeletedReason: f.DeletedReason, Events: events,
 	}, nil
 }
 
