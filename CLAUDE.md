@@ -110,8 +110,9 @@ okuru/
 
 ## 開発ルール
 
-- コミットは Conventional Commits。シークレットはコミットしない(ローカルの `test` 認証情報以外は `.env` に置き、gitignore する)
+- コミットは Conventional Commits(説明文は日本語。「Claude への作業指示」を参照)。シークレットはコミットしない(ローカルの `test` 認証情報以外は `.env` に置き、gitignore する)
 - Go: `go vet`、`golangci-lint`、`go test ./...` が通ること。ドメイン層は AWS SDK に依存させず、インターフェース越しに DynamoDB や S3 を呼ぶ
+- よく使うコマンド(起動、テスト、lint、E2E)は `Makefile` にまとめてある。`make help` で一覧を出せる。コマンドを増やしたら Makefile と README の「テスト」も更新する
 - TypeScript: `strict`、ESLint、Prettier、`svelte-check`
 - Terraform: `terraform fmt`、`terraform validate`、tflint
 - 設計を変えたら、docs とこのファイルを同じコミットで更新する
@@ -123,4 +124,6 @@ okuru/
 - 決定事項(D*)を覆す提案は、実装の前にユーザーへ確認する
 - Floci で動かない機能が見つかったら、場当たりの回避策を入れず、`docs/floci-spike.md` に記録してフォールバックを提案する
 - 完了したタスクは `docs/roadmap.md` のチェックボックスを更新する
-- ユーザーへの応答は日本語。コード、識別子、コミットメッセージは英語
+- ユーザーへの応答は日本語。コードと識別子は英語
+- コード内のコメントは日本語で書く(Go の doc コメント、Terraform、シェルスクリプト、Svelte/TS を含む)。識別子、ログやエラーのメッセージ文字列は変えない。半角文字と全角文字の間には半角スペースを入れる
+- コミットメッセージは日本語。Conventional Commits の type と scope(`feat(web):` など)は英語のまま、説明文を日本語で書く。半角文字と全角文字の間には半角スペースを入れる(例: `feat(web): 管理画面に Playwright の E2E テストを追加`)
