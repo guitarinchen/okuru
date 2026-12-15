@@ -166,3 +166,64 @@ progress {
   font-size: 0.875rem;
   margin: 0;
 }
+
+h2 {
+  font-size: 1rem;
+  margin: 1rem 0 0;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0.5rem 0;
+}
+
+dt {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+dd {
+  margin: 0;
+}
+
+ul.events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+}
+
+ul.events li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  align-items: baseline;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.25rem;
+}
+
+ul.events time,
+ul.events code {
+  color: var(--muted);
+}
+
+.warn-text {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+button.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+a {
+  color: var(--accent);
+  margin-top: 0.5rem;
+}

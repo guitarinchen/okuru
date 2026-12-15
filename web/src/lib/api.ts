@@ -5,6 +5,8 @@ export class ApiError extends Error {
     public readonly status: number,
     public readonly code: string,
     message: string,
+    /** ロックが解除されるまでの秒数(code が "locked" の場合)。 */
+    public readonly retryAfter?: number,
   ) {
     super(message);
   }
@@ -16,6 +18,8 @@ export interface CreateUploadRequest {
   contentType?: string;
   expiresIn?: number;
   maxDownloads?: number | null;
+  password?: string;
+  notifyTarget?: string;
 }
 
 export interface CreateUploadResponse {
@@ -46,6 +50,27 @@ export interface DownloadResponse {
   expiresIn: number;
 }
 
+export type EventType = 'created' | 'completed' | 'download_issued' | 'password_failed' | 'revoked' | 'deleted';
+
+export interface HistoryEvent {
+  type: EventType;
+  at: string;
+  ipHash?: string;
+  userAgent?: string;
+}
+
+export interface ManageResponse {
+  id: string;
+  status: 'pending' | 'active' | 'deleted';
+  filename: string;
+  size: number;
+  expiresAt: string;
+  maxDownloads?: number;
+  downloadCount: number;
+  requiresPassword: boolean;
+  events: HistoryEvent[];
+}
+
 async function request<T>(method: string, path: string, init?: { body?: unknown; token?: string }): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -63,9 +88,17 @@ async function request<T>(method: string, path: string, init?: { body?: unknown;
   }
 
   if (!res.ok) {
-    const data = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
-    throw new ApiError(res.status, data?.error?.code ?? 'internal', data?.error?.message ?? res.statusText);
+    const data = (await res.json().catch(() => null)) as {
+      error?: { code?: string; message?: string; retryAfter?: number };
+    } | null;
+    throw new ApiError(
+      res.status,
+      data?.error?.code ?? 'internal',
+      data?.error?.message ?? res.statusText,
+      data?.error?.retryAfter,
+    );
   }
+  if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
@@ -83,8 +116,16 @@ export const completeUpload = (id: string, manageToken: string) =>
 
 export const getFile = (id: string) => request<FileInfo>('GET', `/api/files/${encodeURIComponent(id)}`);
 
-export const issueDownload = (id: string) =>
-  request<DownloadResponse>('POST', `/api/files/${encodeURIComponent(id)}/download`, { body: {} });
+export const issueDownload = (id: string, password?: string) =>
+  request<DownloadResponse>('POST', `/api/files/${encodeURIComponent(id)}/download`, {
+    body: password ? { password } : {},
+  });
+
+export const getManage = (id: string, manageToken: string) =>
+  request<ManageResponse>('GET', `/api/files/${encodeURIComponent(id)}/manage`, { token: manageToken });
+
+export const revokeFile = (id: string, manageToken: string) =>
+  request<void>('DELETE', `/api/files/${encodeURIComponent(id)}`, { token: manageToken });
 
 /**
  * PUT the file straight to S3 with a presigned URL, reporting progress.
@@ -125,6 +166,10 @@ export function formatBytes(n: number): string {
   return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
 }
 
+export function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString('ja-JP');
+}
+
 export function messageFor(err: unknown): string {
   if (err instanceof ApiError) {
     switch (err.code) {
@@ -136,6 +181,14 @@ export function messageFor(err: unknown): string {
         return 'このファイルはダウンロード回数の上限に達しました。';
       case 'payload_too_large':
         return 'ファイルサイズが上限を超えています。';
+      case 'invalid_password':
+        return 'パスワードが違います。';
+      case 'locked': {
+        const minutes = Math.max(1, Math.ceil((err.retryAfter ?? 0) / 60));
+        return `パスワードの失敗が続いたため、ロックされています。約 ${minutes} 分後にもう一度お試しください。`;
+      }
+      case 'unauthorized':
+        return '管理リンクが正しくありません。';
       default:
         return err.message;
     }

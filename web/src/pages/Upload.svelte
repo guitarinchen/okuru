@@ -21,6 +21,8 @@
   let expiresIn = $state(24 * 3600);
   let limitDownloads = $state(false);
   let maxDownloads = $state(1);
+  let password = $state('');
+  let notifyTarget = $state('');
 
   type Phase = 'idle' | 'uploading' | 'finishing' | 'done';
   let phase = $state<Phase>('idle');
@@ -50,6 +52,8 @@
         contentType: file.type || 'application/octet-stream',
         expiresIn,
         maxDownloads: limitDownloads ? maxDownloads : null,
+        password: password || undefined,
+        notifyTarget: notifyTarget.trim() || undefined,
       });
       await putToS3(created.upload, file, (r) => (progress = r));
       phase = 'finishing';
@@ -70,6 +74,8 @@
 
   function reset() {
     file = null;
+    password = '';
+    notifyTarget = '';
     result = null;
     phase = 'idle';
     progress = 0;
@@ -97,6 +103,7 @@
     </div>
     <p class="warn">管理リンクはこの画面でしか表示されません。必要なら今保存してください。</p>
 
+    <a href={new URL(result.manageUrl).pathname}>管理画面を開く</a>
     <button type="button" class="secondary" onclick={reset}>別のファイルを送る</button>
   </section>
 {:else}
@@ -133,6 +140,27 @@
         aria-label="最大ダウンロード回数"
       />
     {/if}
+
+    <label for="password">パスワード(任意、8〜128 文字)</label>
+    <input
+      id="password"
+      type="password"
+      autocomplete="new-password"
+      minlength="8"
+      maxlength="128"
+      bind:value={password}
+      disabled={busy}
+    />
+
+    <label for="notify">ダウンロード通知の宛先(任意)</label>
+    <input
+      id="notify"
+      type="email"
+      autocomplete="email"
+      placeholder="you@example.com"
+      bind:value={notifyTarget}
+      disabled={busy}
+    />
 
     {#if busy}
       <progress max="1" value={phase === 'finishing' ? 1 : progress}></progress>
