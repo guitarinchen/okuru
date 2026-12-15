@@ -182,7 +182,7 @@ S3 の ObjectCreated イベントを SQS に送り、`finalize` Lambda が SHA-2
 | 層 | 内容 | 実行場所 |
 |---|---|---|
 | ユニット | ドメインロジック(期限計算、状態遷移、バリデーション、トークン処理)。AWS SDK はインターフェースで差し替え | ローカル、CI |
-| 統合 | Floci に対して、DynamoDB の条件付き更新、S3 の presign と Head と Delete、`cleanup` の動作を検証 | CI(Floci をサービスコンテナで起動) |
+| 統合 | Floci に対して、DynamoDB の条件付き更新、S3 の presign と Head と Delete、`cleanup` の動作を検証 | CI(Floci を `docker compose` で起動。Docker ソケットが要るためサービスコンテナは不可)。`go test -tags integration ./internal/store/...` と `scripts/smoke.sh` |
 | 並行性 | 回数制限 N のファイルに対し、M 個の並列リクエストでダウンロードを発行し、成功が N 件ちょうどであることを確認 | 統合テストに含める |
 | E2E | ブラウザでアップロード → ダウンロード → 期限切れの一連を確認(Playwright、Phase 4) | ローカル、CI |
 

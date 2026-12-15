@@ -74,7 +74,7 @@
 - Frontend: Svelte、TypeScript、Vite
 - IaC: Terraform(AWS provider)
 - Local AWS: Floci(Docker)
-- CI: GitHub Actions(Floci をサービスコンテナで起動して統合テスト)
+- CI: GitHub Actions(Floci を `docker compose` で起動して統合テスト。Lambda の起動に Docker ソケットが要るため、サービスコンテナは使えない)
 - CLI(Phase 5): Rust または Go
 
 ## ディレクトリ構成(目標)

@@ -42,7 +42,7 @@
 ## Phase 3: 削除、非同期処理、CI(目安 1 週間)
 
 - [ ] `cleanup` Lambda と Scheduler(GSI で期限切れ、回数超過、放棄された pending を削除)
-- [ ] S3 Lifecycle ルールと DynamoDB TTL(バックストップ)
+- [x] S3 Lifecycle ルールと DynamoDB TTL(バックストップ)
 - [ ] S3 イベント → SQS → `finalize` Lambda(SHA-256 の記録)
 - [ ] GitHub Actions: lint、ユニットテスト、Floci を使った統合テスト、`terraform validate`
 - [ ] 統合テスト: `cleanup` の動作、条件付き更新、presign
