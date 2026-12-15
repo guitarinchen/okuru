@@ -71,7 +71,7 @@ UpdateItem files[file_id]
   ConditionExpression: #status = :active
                        AND expires_at > :now
                        AND (attribute_not_exists(max_downloads) OR download_count < max_downloads)
-                       AND (attribute_not_exists(locked_until) OR locked_until < :now)
+                       AND (attribute_not_exists(locked_until) OR locked_until <= :now)
   ReturnValues:        ALL_NEW
 ```
 

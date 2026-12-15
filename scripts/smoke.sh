@@ -71,7 +71,67 @@ id2=$(echo "$json" | jq -r .id); token2=$(echo "$json" | jq -r .manageToken); pu
 curl -s -o /dev/null -X PUT "$put2" --data-binary 'helloworld'
 check "complete with size mismatch -> 400" 400 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads/$id2/complete" -H "Authorization: Bearer $token2")"
 
+echo "== password protection, lockout, manage, delete, notify =="
+pw="smoke-test-password"
+body=$(jq -n --arg pw "$pw" --argjson size "$size" '{filename:"秘密.bin", size:$size, password:$pw, maxDownloads:3, notifyTarget:"smoke@example.com"}')
+json=$(curl -s -X POST "$api/api/uploads" -H 'Content-Type: application/json' -d "$body")
+pid=$(echo "$json" | jq -r .id); ptoken=$(echo "$json" | jq -r .manageToken); pput=$(echo "$json" | jq -r .upload.url)
+curl -s -o /dev/null -X PUT "$pput" --data-binary @"$tmp/in.bin"
+check "complete (password file)" 200 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads/$pid/complete" -H "Authorization: Bearer $ptoken")"
+
+meta=$(curl -s "$api/api/files/$pid")
+check "requiresPassword" true "$(echo "$meta" | jq -r .requiresPassword)"
+check "filename is hidden before the password check" null "$(echo "$meta" | jq -r '.filename // "null"')"
+check "size is hidden before the password check" null "$(echo "$meta" | jq -r '.size // "null"')"
+
+BAD_PW_BODY='{"password":"wrong-value"}'  # betterleaks:allow
+SHORT_PW_BODY='{"filename":"a","size":1,"password":"short"}'  # betterleaks:allow
+dl() { curl -s -w '\n%{http_code}' -X POST "$api/api/files/$pid/download" -H 'Content-Type: application/json' -d "$1"; }
+check "no password -> 403" 403 "$(dl '{}' | tail -1)"
+check "wrong password -> 403" 403 "$(dl "$BAD_PW_BODY" | tail -1)"
+res=$(dl "$(jq -n --arg pw "$pw" '{password:$pw}')")
+check "correct password -> 200" 200 "$(echo "$res" | tail -1)"
+check "filename revealed after the password check" "秘密.bin" "$(echo "$res" | sed '$d' | jq -r .filename)"
+curl -s -o "$tmp/pout.bin" "$(echo "$res" | sed '$d' | jq -r .url)"
+cmp -s "$tmp/in.bin" "$tmp/pout.bin" && pass "password file bytes match" || fail "password file bytes differ"
+
+echo "-- lockout (5 failures lock for 15 minutes)"
+for n in 1 2 3 4; do dl "$BAD_PW_BODY" >/dev/null; done
+res=$(dl "$BAD_PW_BODY")
+check "5th failure -> 423" 423 "$(echo "$res" | tail -1)"
+check "retryAfter" 900 "$(echo "$res" | sed '$d' | jq -r .error.retryAfter)"
+res=$(dl "$(jq -n --arg pw "$pw" '{password:$pw}')")
+check "correct password while locked -> 423" 423 "$(echo "$res" | tail -1)"
+
+echo "-- manage"
+check "manage without token -> 401" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/$pid/manage")"
+check "manage with another file's token -> 401" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/$pid/manage" -H "Authorization: Bearer $token")"
+mg=$(curl -s "$api/api/files/$pid/manage" -H "Authorization: Bearer $ptoken")
+check "manage downloadCount" 1 "$(echo "$mg" | jq -r .downloadCount)"
+check "manage maxDownloads" 3 "$(echo "$mg" | jq -r .maxDownloads)"
+types=$(echo "$mg" | jq -r '[.events[].type] | unique | join(",")')
+check "history has created/completed/download_issued/password_failed" "completed,created,download_issued,password_failed" "$types"
+check "history never exposes a raw IP" 0 "$(echo "$mg" | jq -r '[.events[].ipHash // "" | select(test("[.:]"))] | length')"
+
+echo "-- delete"
+check "DELETE without token -> 401" 401 "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$api/api/files/$pid")"
+check "DELETE" 204 "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$api/api/files/$pid" -H "Authorization: Bearer $ptoken")"
+check "DELETE is idempotent" 204 "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$api/api/files/$pid" -H "Authorization: Bearer $ptoken")"
+check "GET after delete -> 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/$pid")"
+bucket=$(terraform -chdir="$root/infra/terraform/envs/local" output -raw files_bucket 2>/dev/null)
+if [ -n "$bucket" ] && command -v aws >/dev/null; then
+  if AWS_ENDPOINT_URL="${AWS_ENDPOINT_URL:-http://localhost:4566}" AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+    aws s3api head-object --bucket "$bucket" --key "files/$pid" >/dev/null 2>&1; then
+    fail "stored bytes still exist after DELETE"
+  else
+    pass "stored bytes are gone from S3"
+  fi
+fi
+check "manage shows the tombstone" deleted "$(curl -s "$api/api/files/$pid/manage" -H "Authorization: Bearer $ptoken" | jq -r .status)"
+
 echo "== validation =="
+check "password too short -> 400" 400 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads" -H 'Content-Type: application/json' -d "$SHORT_PW_BODY")"
+check "invalid notifyTarget -> 400" 400 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads" -H 'Content-Type: application/json' -d '{"filename":"a","size":1,"notifyTarget":"nope"}')"
 check "size over limit -> 413" 413 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/uploads" -H 'Content-Type: application/json' -d '{"filename":"a","size":104857601}')"
 check "unknown file -> 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/files/doesnotexist")"
 check "request id header" 1 "$(curl -s -D - -o /dev/null "$api/api/health" | grep -ci '^x-request-id')"

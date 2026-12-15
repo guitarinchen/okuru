@@ -68,7 +68,8 @@
 
 - `manageToken` はこのレスポンスでしか返さない。
 - `upload.headers` は、PUT 時にそのまま付けるヘッダー。`Content-Length` は署名に含まれるが、ブラウザが本文から自動で付けるため、`headers` には含めない(`fetch` や XHR では設定できない)。宣言した `size` と異なるサイズの PUT は、実 AWS では署名の不一致で拒否される。Floci は拒否しないため、`complete` の `HeadObject` によるサイズ検証が必須(スパイク S4)。
-- Phase 1 では `password` と `notifyTarget` は未対応で、指定すると `400`(Phase 2 で対応)。
+- `notifyTarget` はメールアドレスのみ(表示名付きは不可、254 文字以内)。ダウンロードを発行するたびに通知する(ベストエフォート。通知の失敗はダウンロードに影響しない)。
+- `password` は 8〜128 文字。サーバーには argon2id のハッシュだけを保存する。
 - `size` が上限を超える場合は `413`。
 
 ### POST `/api/uploads/{id}/complete`
@@ -125,8 +126,11 @@
 }
 ```
 
-- パスワード付きで未指定の場合は `403` `invalid_password`。
-- 失敗が続くと `423` `locked`。
+- リクエストボディは省略できる(パスワードなしのファイル)。パスワードが不要なファイルに `password` を付けても無視する。
+- パスワード付きで未指定の場合は `403` `invalid_password`(失敗回数には数えない)。誤ったパスワードも `403` で、ダウンロード回数は消費しない。
+- 同じファイルで 5 回失敗すると 15 分間ロックされ、`423` `locked` を返す(5 回目の失敗の応答も `423`)。ロック中は正しいパスワードでも `423` で、回数を消費しない。応答の `error.retryAfter` と `Retry-After` ヘッダーに、解除までの秒数が入る。
+- 正しいパスワードで成功すると、失敗回数とロックをリセットする。
+- ファイル名とサイズは、パスワードの検証に成功したこの応答で初めて返す。
 
 ### GET `/api/files/{id}/manage`
 
@@ -145,16 +149,23 @@
   "downloadCount": 1,
   "requiresPassword": true,
   "events": [
-    { "type": "download_issued", "at": "2026-12-15T10:11:12Z", "ipHash": "a1b2c3d4e5f60718" }
+    { "type": "download_issued", "at": "2026-12-15T10:11:12Z", "ipHash": "a1b2c3d4e5f60718", "userAgent": "Mozilla/5.0 ..." }
   ]
 }
 ```
+
+- `events` は新しい順で、最大 100 件。`ipHash` はソルト付き SHA-256 の先頭 16 文字(生の IP は保存しない)。`userAgent` は先頭 200 文字まで。どちらも記録がなければ省略する。
+- `status` は保存されている状態(`pending` / `active` / `deleted`)。期限切れや回数超過は、`expiresAt`、`downloadCount`、`maxDownloads` から判断する。削除後も、墓標が残る間(1 日)は `deleted` として参照できる。
+- `maxDownloads` は無制限のとき省略する。
 
 ### DELETE `/api/files/{id}`
 
 即時に失効させ、S3 のファイルを削除する。認証: 管理トークン。
 
-レスポンス `204`。すでに削除済みなら `204`(冪等)。
+レスポンス `204`。すでに削除済みなら `204`(冪等)。存在しない ID は `404`。
+
+- S3 のオブジェクトを先に削除し、そのあと DynamoDB を `deleted`(理由 `revoked`)に更新する。途中で失敗しても、再実行で完了する。
+- アップロード未完了(`pending`)のファイルも削除できる。
 
 ### GET `/api/health`
 
