@@ -75,7 +75,7 @@
       <dt>{t('manage.status')}</dt>
       <dd>{statusLabel}</dd>
       <dt>{t('manage.expires')}</dt>
-      <dd>{formatDateTime(data.expiresAt)}<span class="hint"> ({relativeTime(data.expiresAt)})</span></dd>
+      <dd>{formatDateTime(data.expiresAt)}<span class="hint after">({relativeTime(data.expiresAt)})</span></dd>
       <dt>{t('manage.downloads')}</dt>
       <dd>
         {data.maxDownloads !== undefined

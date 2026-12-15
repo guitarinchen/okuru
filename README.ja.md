@@ -8,6 +8,8 @@
 
 > ステータス: 機能一式(Phase 1〜3 とメール通知)はローカルで動作し、テストで確認済みです。AWS 環境(`envs/aws`)は `validate` まで通っていますが、実際の AWS アカウントへの `apply` は未実施です([ステータス](#ステータス)を参照)。
 
+![okuru のデモ: パスワードと回数制限つきでアップロードし、ダウンロード、管理、削除まで](docs/assets/demo.gif)
+
 ## 特徴
 
 - アカウント不要。アップロードすると、共有リンクと自分だけの管理リンクが発行されます。
@@ -35,6 +37,8 @@ API の通し確認(約 2 分。大半は期限切れの待ち時間です。`cu
 ```sh
 scripts/smoke.sh                  # SKIP_CLEANUP=1 で待ち時間を省略
 ```
+
+上のデモ GIF は `cd web && npm run demo` で生成します(Playwright で実際の UI を操作します)。
 
 Firefox の注意: Floci の presigned URL は `http://localhost.floci.io:4566` を使います。HTTPS-Only Mode で遮断されるため、このホストを例外に追加してください。ダウンロード時にコンソールへ出る「insecure connection」の警告は、ローカルだけで出るもので無視して構いません(AWS では出ません)。
 

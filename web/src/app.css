@@ -359,3 +359,8 @@ progress {
       border-color 0.15s;
   }
 }
+
+/* 値と、同じ行で後続するヒントとの間の小さな余白 */
+.hint.after {
+  margin-left: 0.4em;
+}
