@@ -8,7 +8,7 @@
 
 > ステータス: 機能一式(Phase 1〜3 とメール通知)はローカルで動作し、テストで確認済みです。AWS 環境(`envs/aws`)は `validate` まで通っていますが、実際の AWS アカウントへの `apply` は未実施です([ステータス](#ステータス)を参照)。
 
-![okuru のデモ: パスワードと回数制限つきでアップロードし、ダウンロード、管理、削除まで](docs/assets/demo.gif)
+![okuru のデモ: パスワードと回数制限つきでアップロードし、ダウンロード、管理、削除まで](docs/assets/demo.ja.gif)
 
 ## 特徴
 
@@ -38,7 +38,17 @@ API の通し確認(約 2 分。大半は期限切れの待ち時間です。`cu
 scripts/smoke.sh                  # SKIP_CLEANUP=1 で待ち時間を省略
 ```
 
-上のデモ GIF は `cd web && npm run demo` で生成します(Playwright で実際の UI を操作します)。
+デモ GIF(日本語版は `docs/assets/demo.ja.gif`、英語版は `demo.gif`)は `cd web && npm run demo` で生成します。Playwright で実際の UI を操作します。日本語フォントがない環境でも、Noto Sans JP(`@fontsource/noto-sans-jp`)を読み込んで描画します。
+
+メールの注意: Floci の SES は `SendEmail` を受け付けますが、実際には配送しません。そのため、ローカルではダウンロード通知が受信箱に届くことはありません。通知の経路(API → SNS → `mailer` Lambda → SES)が動いたかは、Lambda のログで確認できます。
+
+```sh
+docker compose run --rm setup aws logs filter-log-events \
+  --log-group-name /aws/lambda/okuru-local-mailer \
+  --endpoint-url http://floci:4566 --query 'events[].message' --output text
+```
+
+`notification e-mail sent` が出ていれば、SES の呼び出しは成功しています。実際に届けるには、実 AWS にデプロイして SES の送信元を検証する必要があります(後述)。
 
 Firefox の注意: Floci の presigned URL は `http://localhost.floci.io:4566` を使います。HTTPS-Only Mode で遮断されるため、このホストを例外に追加してください。ダウンロード時にコンソールへ出る「insecure connection」の警告は、ローカルだけで出るもので無視して構いません(AWS では出ません)。
 
