@@ -44,7 +44,7 @@
 - [x] `cleanup` Lambda と Scheduler(GSI で期限切れ、回数超過、放棄された pending を削除)
 - [x] S3 Lifecycle ルールと DynamoDB TTL(バックストップ)
 - [x] S3 イベント → SQS → `finalize` Lambda(SHA-256 の記録)
-- [ ] GitHub Actions: lint、ユニットテスト、Floci を使った統合テスト、`terraform validate`
+- [x] GitHub Actions: lint、ユニットテスト、Floci を使った統合テスト、`terraform validate`
 - [x] 統合テスト: `cleanup` の動作、条件付き更新、presign
 
 完了条件: FR-8 を満たし、CI が PR ごとに緑になる。
@@ -52,7 +52,7 @@
 ## Phase 4: 仕上げと公開(目安 1〜2 週間)
 
 - [x] UI の改善(進捗表示、エラー表示、レスポンシブ、日本語と英語)
-- [x] E2E テスト(Playwright)。`web/e2e/` に 6 件(アップロード→ダウンロード→削除、パスワードとロック、言語切替、入力検証、スマホ幅)。ローカルでは通過、CI は未実行
+- [x] E2E テスト(Playwright)。`web/e2e/` に 6 件(アップロード→ダウンロード→削除、パスワードとロック、言語切替、入力検証、スマホ幅)。ローカルと CI の両方で通過
 - [ ] `envs/aws` を整備して、本物の AWS にデプロイ(CloudFront、独自ドメイン、SES の設定)。`envs/aws` と `modules/web` は作成済みで `validate` まで確認。実 AWS での `apply` と、`docs/architecture.md` の「実 AWS で未検証の点」の確認が残り
 - [ ] 公開版を小さく運用する(Q7)。自分の仕事で使い、不具合や改善点を記録する
 - [x] README を整える(英語と日本語、構成図、デモ GIF、クイックスタート、設計判断)。すべて作成済み(デモ GIF は `npm run demo` で生成)。`scripts/up.sh` を追加した
@@ -74,7 +74,7 @@
 
 - [x] README に構成図(Mermaid)と、動作 GIF がある
 - [ ] 「2 コマンドでローカルに立ち上がる」と明記され、実際にその手順で動く
-- [ ] CI のバッジがあり、Floci を使った統合テストが回っている
+- [x] CI のバッジがあり、Floci を使った統合テストが回っている
 - [ ] 設計判断(なぜこの構成か、何を捨てたか)が文書化されている
 - [ ] 同時実行制御、パスワードのロック、期限掃除の設計を説明できる
 - [ ] 実際に運用して得た知見(障害や改善)を書いている

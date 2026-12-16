@@ -1,5 +1,7 @@
 # okuru
 
+[![ci](https://github.com/guitarinchen/okuru/actions/workflows/ci.yaml/badge.svg)](https://github.com/guitarinchen/okuru/actions/workflows/ci.yaml)
+
 [English](README.md) | **日本語**
 
 有効期限・ダウンロード回数・パスワードを指定できる、セルフホスト可能なファイル受け渡しサービスです。アップロードして共有リンクを渡すだけで、不要になったファイルは自動で消えます。
@@ -123,7 +125,7 @@ Route 53 のホストゾーンが必要です。SES は最初サンドボック�
 |---|---|
 | アップロード、ダウンロード、パスワード、ロック、管理、削除 | 完了(ローカルでテスト済み) |
 | cleanup、SHA-256 の finalize、メール通知 | 完了(ローカルでテスト済み) |
-| CI(GitHub Actions) | 作成済み。GitHub 上では未実行 |
+| CI(GitHub Actions) | 完了。全ジョブが緑(lint、テスト、Floci 統合テスト、E2E) |
 | `envs/aws`(CloudFront、ACM、SES ドメイン) | 作成して validate 済み。**実際の AWS アカウントには未適用** |
 | UI(進捗表示、ドラッグ&ドロップ、レスポンシブ、日英切替)、ブラウザ E2E テスト | 完了(ローカルでテスト済み) |
 | E2E 暗号化、CLI、マルチパートアップロード | 後日(Phase 5) |

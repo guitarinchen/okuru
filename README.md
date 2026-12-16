@@ -1,5 +1,7 @@
 # okuru
 
+[![ci](https://github.com/guitarinchen/okuru/actions/workflows/ci.yaml/badge.svg)](https://github.com/guitarinchen/okuru/actions/workflows/ci.yaml)
+
 **English** | [日本語](README.ja.md)
 
 A self-hostable file handoff service. Upload a file, pick an expiry, a download limit and an optional password, and share the link. The file deletes itself when it is no longer needed.
@@ -123,7 +125,7 @@ This needs a Route 53 hosted zone. SES starts in its sandbox (verified recipient
 |---|---|
 | Upload, download, password, lockout, manage, delete | Done, tested locally |
 | Cleanup, SHA-256 finalize, e-mail notification | Done, tested locally |
-| CI (GitHub Actions) | Written, not yet run on GitHub |
+| CI (GitHub Actions) | Done, all jobs green (lint, tests, Floci integration, E2E) |
 | `envs/aws` (CloudFront, ACM, SES domain) | Written and validated, **not applied to a real AWS account** |
 | UI (progress, drag and drop, responsive, Japanese/English), browser E2E tests | Done, tested locally |
 | E2E encryption, CLI, multipart upload | Later (Phase 5) |

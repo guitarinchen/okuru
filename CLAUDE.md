@@ -15,12 +15,13 @@
 
 ## 現在の状況
 
-- フェーズ: 1〜3 の実装は完了(`scripts/smoke.sh` 全項目合格。cleanup と finalize も Floci で確認済み)。残りは GitHub Actions の初回実行(push 後に確認)。次は Phase 4
+- フェーズ: 1〜3 の実装は完了(`scripts/smoke.sh` 全項目合格。cleanup と finalize も Floci で確認済み)。GitHub Actions も全ジョブが緑(2026-12-16)。次は Phase 4 の残り
 - ローカルでは、ダウンロード時に Firefox のコンソールへ「insecure connection」の警告が出る(Floci の URL が http のため。実 AWS では出ない。無視してよい)
-- 開発の流れ: `docker compose up -d` → `scripts/build-lambda.sh` → `terraform -chdir=infra/terraform/envs/local apply` → `scripts/smoke.sh`(API の通し確認)、`scripts/dev.sh`(Vite 開発サーバー。`/api` を Floci に中継)
+- 起動: `docker compose up --build` だけで、Floci、Lambda のビルド、`terraform apply`(`setup` サービス)、SPA の配信(`web` サービス。http://localhost:5173)まで済む。ホストに必要なのは Docker のみ。初期化は `docker compose down -v`
+- 開発の流れ(ホストにツールを入れる方式。上の方式とは Terraform の状態が別なので併用しない): `scripts/up.sh` → `scripts/smoke.sh <API の URL>`(API の通し確認。Docker 方式では `http://localhost:5173`)、`scripts/dev.sh`(Vite 開発サーバー。`/api` を Floci に中継)
 - スパイク結果(2026-12-15): 必須 S1〜S9 は S4 以外が合格。S4(署名済み `Content-Length` の強制)は Floci が非対応で、`complete` の `HeadObject` 検証をフォールバックに採用。推奨 S10〜S16 もすべて合格。詳細は `docs/floci-spike.md`
 - 次の作業:
-  1. GitHub に push して CI が緑になることを確認し、`docs/roadmap.md` の CI 項目にチェックを付ける。その後 Phase 4 の残り。通知メール(SNS → `mailer` → SES)、`envs/aws`、`modules/web`、`scripts/deploy-web.sh` は作成済みで、`envs/aws` は `validate` まで確認(実 AWS への `apply` は未実施。未検証の点は `docs/architecture.md`)。UI 改善、E2E(Playwright)、README は完了。残りは実 AWS へのデプロイと公開運用
+  1. Phase 4 の残り。通知メール(SNS → `mailer` → SES)、`envs/aws`、`modules/web`、`scripts/deploy-web.sh` は作成済みで、`envs/aws` は `validate` まで確認(実 AWS への `apply` は未実施。未検証の点は `docs/architecture.md`)。UI 改善、E2E(Playwright)、README は完了。残りは実 AWS へのデプロイと公開運用
 - `scripts/spike/` は検証用の捨ててよいコード(Phase 1 の実装は `backend/`、`infra/`、`web/`)
 
 ## ドキュメント一覧
